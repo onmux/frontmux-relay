@@ -1,0 +1,10 @@
+[build]
+  publish = "."
+
+[[edge_functions]]
+  path = "/api/relay"
+  function = "relay"
+
+[[edge_functions]]
+  path = "/"
+  function = "relay"

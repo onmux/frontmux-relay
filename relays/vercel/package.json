@@ -1,0 +1,7 @@
+{
+  "name": "frontmux-vercel-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Serverless HTTP/Batch relay endpoint for frontmux-relay on Vercel"
+}

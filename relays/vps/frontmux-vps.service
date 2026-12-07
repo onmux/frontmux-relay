@@ -1,0 +1,16 @@
+# Project: https://github.com/onmux/frontmux-relay
+[Unit]
+Description=frontmux-relay Personal VPS Relay
+After=network.target
+
+[Service]
+Type=simple
+Environment=PORT=8080
+Environment=AUTH_KEY=CHANGE_ME_AUTH_KEY
+WorkingDirectory=/opt/frontmux-vps
+ExecStart=/usr/bin/node /opt/frontmux-vps/server.js
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

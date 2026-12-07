@@ -1,0 +1,12 @@
+{
+  "name": "frontmux-render-relay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Zero-dependency Node.js HTTP/Batch and Raw TCP-over-WebSocket relay for Render",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

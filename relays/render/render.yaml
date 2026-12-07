@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: frontmux-render-relay
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: node server.js
+    envVars:
+      - key: AUTH_KEY
+        sync: false

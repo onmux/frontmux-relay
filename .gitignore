@@ -1,0 +1,15 @@
+# Local user configuration & sensitive credentials
+config.json
+ui_prefs.json
+
+# Local MITM Root CA private key & isolated browser profile
+ca/
+browser_profile/
+
+# Rust & Python build/cache artifacts
+target/
+__pycache__/
+*.pyc
+*.log
+*.exe
+*.zip

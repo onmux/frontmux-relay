@@ -1,0 +1,17 @@
+# Project: https://github.com/onmux/frontmux-relay
+# First-time setup (interactive menu):
+#   docker compose run --rm frontmux-relay -c /data/config.json --menu
+# Background run:
+#   docker compose up -d
+
+services:
+  frontmux-relay:
+    build: .
+    container_name: frontmux-relay
+    restart: unless-stopped
+    ports:
+      - "8085:8085"
+      - "8086:8086"
+    volumes:
+      - ./data:/data
+    command: ["-c", "/data/config.json", "--host", "0.0.0.0", "--no-prompt"]
