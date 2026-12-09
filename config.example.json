@@ -78,13 +78,20 @@
     "youtube.com",
     "youtu.be",
     "ytimg.com",
-    "googlevideo.com",
     "gstatic.com",
     "googleapis.com",
     "googleusercontent.com",
     "ggpht.com",
     "gmail.com"
   ],
+  "passthrough_hosts": [],
+  "passthrough_fragment": {
+    "enabled": true,
+    "min_len": 10,
+    "max_len": 30,
+    "min_delay_ms": 2,
+    "max_delay_ms": 6
+  },
   "ca_dir": "ca",
   "batch_window_ms": 20,
   "max_batch_size": 12,

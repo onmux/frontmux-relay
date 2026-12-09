@@ -133,9 +133,9 @@ When launched without `--no-prompt` or `--backend`, `frontmux-relay` starts with
 - `[1] Start Proxy Now` — Validates that the active engine has at least one real relay URL (refusing to start with setup guidance if empty). If `Use Scanner Clean IPs` is enabled and cached IPs exist, asks whether to reuse the cache or scan fresh IPs.
 - `[2] Select Active Engine` — Lists the 10 built-in/preset engines (`cloudflare`, `google_apps_script`, `render`, `vercel`, `netlify`, `supabase`, `google-cloud-run`, `fly-io`, `deno-deploy`, `aws-lambda`) plus custom relays created in `[3]`.
 - `[3] Manage Custom Relays` — Add, edit, or delete custom WebSocket or HTTP relays (including personal VPS servers running `relays/vps/server.js`).
-- `[4] Configure Active Engine Settings` — Option-based editor for URLs, Transport (`websocket` / `http`), `WebSocket Multiplexing (X-Mux: 1)` (defaults to `OFF`, locked `OFF` in `http` mode), `Auth Key`, `Custom SNI`, `Clean IPs (Manual)`, `Use Scanner Clean IPs`, and TLS Fragmentation.
-- `[5] Network, Ports & Log Settings` — Configure `bind_host`, `proxy_mode`, ports, `log_level`, timeouts, batching, and the `Clean IP Cache` toggle (`[8]`).
-- `[6] Tools (IP Scanner & HTTPS CA)` — `[1]` runs the 4-provider Clean IP scanner (`Cloudflare`, `Google`, `Fastly`, `Vercel`) across 6 tiers (`Blink` 100 to `Abyssal` continuous 1500-IP waves, `Ctrl+S` to stop and save); `[2]` installs or repairs the local MITM Root CA.
+- `[4] Configure Active Engine Settings` — Option-based editor for URLs, Transport (`websocket` / `http`), `WebSocket Multiplexing (X-Mux: 1)`, `Mux Streams / Tunnel` (appears when Mux is ON, with 6 modes: `Auto`, `2`, `3`, `4`, `5`, and `Custom Cap 6–128` for personal VPS), `Auth Key`, `Custom SNI`, `Use Scanner Clean IPs` (with conditional `Clean IP Provider` submenu: `Auto`, `Cloudflare`, `Google`, `Fastly`, `Vercel`), interactive `Clean IPs (Manual)` editor, and TLS Fragmentation.
+- `[5] Network, Ports & Log Settings` — Configure `bind_host`, `proxy_mode`, ports, numbered `Log Level` selector (`error`/`warn`/`info`/`debug`/`trace`), timeouts, `Clean IP Cache`, `Saved Clean IP Count` (1–30), `Auto-Block Bad IPs` (ON by default) with conditional `Bad IP Fail Threshold` (default `3`), and `Mux Streams / Tunnel`.
+- `[6] Tools (IP Scanner & HTTPS CA)` — `[1]` runs the 4-provider Clean IP scanner (`CF`, `Google`, `Fastly`, `Vercel`) across 6 tiers (`Blink`, `Quick`, `Standard`, `Deep`, `Bathyal`, `Abyssal`, with immediate `Ctrl+S` or `s` stop & save on both Unix/Termux and Windows); `[2]` installs/repairs the local MITM Root CA (at startup in HTTP mode, if the CA is already installed, the reinstall prompt defaults to `N`).
 - `[7] Help & Setup Guide` — Built-in setup and troubleshooting summary.
 - `[9] Reset Settings` — Reset network defaults or factory-reset `config.json`.
 
@@ -147,7 +147,7 @@ In sub-menus, values in `[brackets]` are current defaults (press Enter to keep),
 2. Deploy one server template from [`relays/`](https://github.com/onmux/frontmux-relay/tree/main/relays) and set `AUTH_KEY` to a secret password. **Cloudflare Pages** is the easiest starting point because WebSocket mode needs no Root CA certificate.
    - If your ISP blocks shared provider domains (`*.pages.dev`, `*.vercel.app`, `*.netlify.app`, `*.onrender.com`), attach a custom domain in that provider's dashboard.
 3. Run `frontmux-relay`, choose your engine in `[2]`, and enter your relay URL and `Auth Key` in `[4]` (or `[3]` for a personal VPS).
-4. If using an HTTP-only relay (`google_apps_script`, `vercel`, `netlify`, `supabase`, `aws-lambda`), run `[6] Tools -> [2] Repair/Install HTTPS Root CA` once and restart your browser.
+4. If using an HTTP-only relay (`google_apps_script`, `vercel`, `netlify`, `supabase`, `aws-lambda`), run `[6] Tools -> [2] Check / Repair / Reinstall HTTPS Root CA` once and restart your browser.
 5. Select `[1] Start Proxy Now`, then configure your browser or system proxy to `127.0.0.1` port `8085` (HTTP/HTTPS and SOCKS5 work on the same port in `mixed` mode).
 
 ## Supported Relays
@@ -185,21 +185,52 @@ Server templates live in [`relays/`](https://github.com/onmux/frontmux-relay/tre
 
 ## Design Notes
 
-- **Per-URL Isolation & Failover:** Clean IPs and SNI overrides are mapped per endpoint (`host|path`), preventing cross-CDN TLS handshake mismatches when mixing providers in one engine. Failing endpoints enter a 60-second cooldown while healthy endpoints keep serving traffic.
-- **WebSocket Multiplexing (`X-Mux: 1`):** When enabled on WebSocket engines, `frontmux-relay` maintains pooled persistent WebSocket connections (`MUX_POOL_SIZE = 2`, `25s` keepalive pings, `0-RTT` stream framing) and falls back automatically to standard single-stream WebSocket if the server does not echo `X-Mux: 1`.
-- **Clean IP Pools:** `Clean IPs (Manual)` is always active on every engine. `Use Scanner Clean IPs` supports `Auto` (detects each URL's CDN automatically) or an explicit provider (`Cloudflare`, `Google`, `Fastly`, `Vercel`), reading from shared pools without erasing saved IPs when toggled.
+- **Per-URL Isolation & Multi-IP Failover:** Clean IPs and SNI overrides are mapped per endpoint (`host|path`). In both HTTP and WebSocket modes, `frontmux-relay` automatically fails over across healthy Clean IPs within a single connection attempt before returning an error to the client.
+- **Runtime Bad-IP Auto-Blocking:** Enabled by default (`3` failures). Failing IPs (`403`, `429`, `503`, timeouts, or mid-session `10054` TCP resets) are cooled down and then blocked **in memory for the current session only**—leaving your saved `config.json` intact. Worker-side `502 Bad Gateway` errors (e.g., Cloudflare Workers blocking `connect()` to another Cloudflare-hosted site) do not penalize healthy Clean IPs.
+- **Dynamic WebSocket Multiplexing (`X-Mux: 1`):** When enabled, `frontmux-relay` caps active streams per tunnel (default `Auto`: `5` on Cloudflare Workers to stay under Cloudflare's 6-socket `connect()` limit, `16` on Render/Custom VPS, or a custom cap up to `128`), spawns additional persistent tunnels up to a `16`-tunnel pool, sends `25s` `MUX_PING` keepalives, writes each WS frame in a single buffer, uses `half_close_linger` (`3s`) to avoid truncating HTTP responses, and transparently retries on a fresh tunnel if an existing one drops.
+- **Clean IP Pools:** `Clean IPs (Manual)` is always active on every engine. `Use Scanner Clean IPs` supports `Auto` (per-URL CDN detection) or an explicit provider (`Cloudflare`, `Google`, `Fastly`, `Vercel`), reading from shared pools without erasing saved IPs when toggled.
 - **Android App Embedding (`jniLibs`):** `frontmux-relay-android-jniLibs.zip` packages `libfrontmux-relay.so` for `arm64-v8a`, `armeabi-v7a`, and `x86_64`. Launch via `ProcessBuilder` with `--config <path> --mode socks5 --socks-port 8086 --no-prompt` and point a TUN-to-SOCKS5 forwarder (such as `libhev-socks5-tunnel.so`) to `127.0.0.1:8086`.
+
+## Recommended Settings for Harsh Networks
+
+- **Best All-Around Setup (Cloudflare WebSocket):**
+  - Attach a **Custom Domain** to your Worker/Pages deployment (avoid shared `*.workers.dev` / `*.pages.dev` if throttled).
+  - Set `Transport Mode` to `websocket`, `WebSocket Multiplexing` to `ON`, and `Mux Streams / Tunnel` to `Auto` (or `4`–`5`).
+  - Enable `Use Scanner Clean IPs` (`Auto` or `Cloudflare`) and `Auto-Block Bad IPs` (`ON`, threshold `3`).
+  - If connections reset during the TLS handshake, enable `TLS Fragmentation` (`3–10` bytes, `5–15` ms).
+  - Keep `Log Level` at `info` or `warn` (avoid `trace` in normal use, as heavy console output slows down Windows/Termux terminals).
+- **Accessing Cloudflare-Hosted Sites (e.g., DeepSeek, v2nodes):** Cloudflare Workers' `connect()` API cannot open sockets to other Cloudflare-proxied IPs (`502` / `down: 0 B`). Use **Render (WebSocket)** or a **Personal VPS (`relays/vps`)** for those sites.
+- **Android / Termux:** Run `termux-wake-lock` before starting, enable **FakeDNS** in NekoBox/v2rayNG/Hiddify, and add Termux to the VPN **Bypass** list.
+
+## Scanner Architecture (Comparison with Masscan)
+
+High-speed Internet scanners such as [masscan](https://github.com/robertdavidgraham/masscan) achieve massive throughput by:
+1. **Asynchronous probing** (decoupling transmit and receive instead of blocking one IP at a time),
+2. **Randomized target ordering** (encrypting/shuffling the IP index across CIDR ranges so no single `/24` subnet is flooded), and
+3. **Custom user-mode TCP/IP** for raw SYN packet transmission.
+
+`frontmux-relay` applies the first two principles specifically for **censored CDN Clean IP discovery** while intentionally avoiding raw SYN packets:
+- **Async Concurrency & Randomized CIDR Sampling:** `sample_ips_from_cidrs` shuffles candidate IPs across all provider CIDR blocks and probes `48–60` targets concurrently via `tokio`.
+- **Full Data-Plane Verification (Beyond SYN):** A raw SYN-ACK only proves port `443` is open—under DPI or IP throttling, the TLS handshake or HTTP response still fails. `frontmux-relay` verifies **TCP -> TLS (with your real SNI & optional fragmentation) -> real HTTP `/cdn-cgi/trace` (`200` + `colo=`) -> 3-probe stability & jitter pass**, rejecting `403`/`429`/`5xx` edge errors before saving.
 
 ## Troubleshooting
 
+- **HTTP relays in Android VPN apps (NekoBox / v2rayNG / Hiddify):**
+  - Enable **FakeDNS** (sometimes labeled *Virtual DNS*, *Fake IP*, or *Remote DNS*) so the SOCKS5 client sends domain names instead of raw poisoned IPs to `frontmux-relay`.
+  - Enable **UDP Forwarding** (*UDP Relay* / *Forward UDP*) if available; if UDP is disabled, QUIC and raw UDP DNS fall back or drop while FakeDNS keeps TCP/DNS working.
+  - Add **Termux** to your VPN app's **Bypass / Disallowed Apps** list to prevent traffic loops.
+- **Installing Root CA on non-root Android (Termux):**
+  - Run `[6] Tools -> [2] Check / Repair / Reinstall HTTPS Root CA`. `frontmux-relay` saves `ca.crt` under `~/.local/share/frontmux-relay/ca/ca.crt` and attempts to copy `frontmux-relay.crt` to `Downloads`.
+  - If Termux lacks storage permission, allow `termux-setup-storage` when prompted (or press `Ctrl+C` and run `termux-setup-storage` then `cp ~/.local/share/frontmux-relay/ca/ca.crt ~/storage/downloads/frontmux-relay.crt`).
+  - Install from **Settings -> Security -> Encryption & credentials -> Install a certificate -> CA certificate**. Note that Android 7+ trusts User CAs in browsers (Chrome/Edge/Firefox) while many native apps ignore User CAs—use WebSocket relays (`cloudflare`, `render`, `vps`) for zero-CA app tunneling.
+- **YouTube videos not playing in Google Apps Script mode:** `googlevideo.com` uses Google's EVA edge rather than `www.google.com` GFE fronting, so `v1.1.0` removes `googlevideo.com` from `direct_domains` so it routes through the Apps Script relay (matching `mhrv-rs`) instead of failing on Google's `www.google.com` GFE edge or poisoned ISP DNS. If your ISP does not block `googlevideo.com` and you want zero-quota direct video, add `"googlevideo.com"` to `passthrough_hosts` in `config.json`.
 - **Timeouts, resets, or SNI blocks:** Enable **TLS Fragmentation** (`3-10` bytes, `5-15` ms) in `[4]`, attach a custom domain to your relay, or populate Clean Edge IPs via `[6] -> [1]` to bypass poisoned ISP DNS.
-- **`CertificateUnknown` in browser:** Run `[6] Tools -> [2] Repair/Install HTTPS Root CA` and restart your browser.
+- **`CertificateUnknown` in browser (Desktop / iOS):** Run `[6] Tools -> [2] Check / Repair / Reinstall HTTPS Root CA` and restart your browser. Leaf certificates use a 365-day validity window with `ServerAuth` EKU and full chain delivery for Windows, macOS, Linux, Android, and iOS compatibility.
 - **`Returned HTML instead of JSON` or `Unauthorized`:** `Auth Key` does not match the relay's `AUTH_KEY`, or the relay was not redeployed after setting `AUTH_KEY`.
-- **Android 7+ HTTP limitation:** User-installed Root CAs are ignored by many native Android apps; prefer WebSocket relays (`cloudflare`, `render`, `vps`) on Android.
 
 ## Contact
 
-For bug reports, questions, or feedback: `on.mux@yahoo.com` or [GitHub Issues](https://github.com/onmux/frontmux-relay/issues).
+For bug reports, questions, or feedback: `sysmux@gmail.com` or [GitHub Issues](https://github.com/onmux/frontmux-relay/issues).
 
 ## License
 

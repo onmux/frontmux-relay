@@ -4,7 +4,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -228,6 +228,11 @@ pub struct FrontingTransport {
     fragment: TlsFragmentConfig,
     ip_idx: AtomicUsize,
     sni_idx: AtomicUsize,
+    bad_ips: RwLock<HashMap<String, Instant>>,
+    ip_failures: RwLock<HashMap<String, u32>>,
+    blocked_ips: RwLock<HashSet<String>>,
+    auto_block_bad_ips: bool,
+    bad_ip_fail_threshold: u32,
     connector: TlsConnector,
     timeout: Duration,
 }
@@ -235,6 +240,26 @@ pub struct FrontingTransport {
 impl FrontingTransport {
     pub fn new(clean_ips: Vec<String>, sni_pool: Vec<String>, timeout_secs: u64) -> Self {
         Self::with_cf(clean_ips, sni_pool, None, TlsFragmentConfig::default(), timeout_secs)
+    }
+
+    pub fn new_with_policy(
+        clean_ips: Vec<String>,
+        sni_pool: Vec<String>,
+        timeout_secs: u64,
+        auto_block_bad_ips: bool,
+        bad_ip_fail_threshold: u32,
+    ) -> Self {
+        Self::with_endpoint_ips_policy(
+            clean_ips,
+            HashMap::new(),
+            sni_pool,
+            String::new(),
+            None,
+            TlsFragmentConfig::default(),
+            timeout_secs,
+            auto_block_bad_ips,
+            bad_ip_fail_threshold,
+        )
     }
 
     pub fn with_cf(
@@ -255,6 +280,30 @@ impl FrontingTransport {
         cf_endpoint: Option<(String, String)>,
         fragment: TlsFragmentConfig,
         timeout_secs: u64,
+    ) -> Self {
+        Self::with_endpoint_ips_policy(
+            clean_ips,
+            endpoint_ips,
+            sni_pool,
+            custom_sni,
+            cf_endpoint,
+            fragment,
+            timeout_secs,
+            true,
+            3,
+        )
+    }
+
+    pub fn with_endpoint_ips_policy(
+        clean_ips: Vec<String>,
+        endpoint_ips: HashMap<String, Vec<String>>,
+        sni_pool: Vec<String>,
+        custom_sni: String,
+        cf_endpoint: Option<(String, String)>,
+        fragment: TlsFragmentConfig,
+        timeout_secs: u64,
+        auto_block_bad_ips: bool,
+        bad_ip_fail_threshold: u32,
     ) -> Self {
         let root_store = rustls::RootCertStore::from_iter(
             webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
@@ -279,6 +328,11 @@ impl FrontingTransport {
             fragment,
             ip_idx: AtomicUsize::new(0),
             sni_idx: AtomicUsize::new(0),
+            bad_ips: RwLock::new(HashMap::new()),
+            ip_failures: RwLock::new(HashMap::new()),
+            blocked_ips: RwLock::new(HashSet::new()),
+            auto_block_bad_ips,
+            bad_ip_fail_threshold: bad_ip_fail_threshold.max(1),
             connector: TlsConnector::from(tls_cfg),
             timeout: Duration::from_secs(timeout_secs),
         }
@@ -310,6 +364,57 @@ impl FrontingTransport {
     /// Opens a raw Domain-Fronted TLS stream to Google's edge for direct Google-domain tunneling
     /// (bypasses Apps Script completely: 0 quota, real browser User-Agent & JavaScript).
     pub async fn open_direct_tls(&self) -> Result<TlsStream<TcpStream>, String> {
+        if !self.clean_ips.is_empty() {
+            let candidates = self.pick_candidate_ips(&self.clean_ips).await;
+            let mut last_err: Option<String> = None;
+            for ip in candidates {
+                let sni = self.next_sni();
+                let addr: SocketAddr = match format!("{ip}:443").parse() {
+                    Ok(a) => a,
+                    Err(e) => {
+                        self.mark_bad_ip(&ip, 300, "invalid IP").await;
+                        last_err = Some(format!("Invalid clean_ip '{ip}': {e}"));
+                        continue;
+                    }
+                };
+                let tcp = match tokio::time::timeout(self.timeout, TcpStream::connect(addr)).await {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        let msg = format!("TCP error on {addr}: {e}");
+                        self.mark_bad_ip(&ip, 60, &msg).await;
+                        last_err = Some(msg);
+                        continue;
+                    }
+                    Err(_) => {
+                        let msg = format!("Timeout connecting to {addr}");
+                        self.mark_bad_ip(&ip, 60, &msg).await;
+                        last_err = Some(msg);
+                        continue;
+                    }
+                };
+                let _ = tcp.set_nodelay(true);
+                let server_name = ServerName::try_from(sni.to_string())
+                    .map_err(|_| format!("Invalid SNI '{sni}'"))?;
+                match tokio::time::timeout(self.timeout, self.connector.connect(server_name, tcp)).await {
+                    Ok(Ok(tls)) => {
+                        self.record_ip_success(&ip).await;
+                        return Ok(tls);
+                    }
+                    Ok(Err(e)) => {
+                        let msg = format!("TLS error on {addr} (SNI {sni}): {e}");
+                        self.mark_bad_ip(&ip, 60, &msg).await;
+                        last_err = Some(msg);
+                    }
+                    Err(_) => {
+                        let msg = format!("TLS timeout on {addr} (SNI {sni})");
+                        self.mark_bad_ip(&ip, 60, &msg).await;
+                        last_err = Some(msg);
+                    }
+                }
+            }
+            return Err(last_err.unwrap_or_else(|| "All clean IPs failed".to_string()));
+        }
+
         let sni = self.next_sni();
         let addr = self.resolve_target_addr(sni).await?;
 
@@ -327,6 +432,82 @@ impl FrontingTransport {
             .map_err(|e| format!("TLS error on {addr} (SNI {sni}): {e}"))
     }
 
+    async fn pick_candidate_ips(&self, pool: &[String]) -> Vec<String> {
+        if pool.is_empty() {
+            return Vec::new();
+        }
+        let n = pool.len();
+        let start = self.ip_idx.fetch_add(1, Ordering::Relaxed) % n;
+        let now = Instant::now();
+        let mut healthy = Vec::with_capacity(n);
+        let mut unblocked = Vec::with_capacity(n);
+        let mut fallback = Vec::with_capacity(n);
+
+        {
+            let guard = self.bad_ips.read().await;
+            let blocked = self.blocked_ips.read().await;
+            for offset in 0..n {
+                let ip = &pool[(start + offset) % n];
+                fallback.push(ip.clone());
+                if self.auto_block_bad_ips && blocked.contains(ip.as_str()) {
+                    continue;
+                }
+                unblocked.push(ip.clone());
+                let in_cooldown = guard.get(ip.as_str()).map(|until| now < *until).unwrap_or(false);
+                if !in_cooldown {
+                    healthy.push(ip.clone());
+                }
+            }
+        }
+
+        let mut chosen = if !healthy.is_empty() {
+            healthy
+        } else if !unblocked.is_empty() {
+            unblocked
+        } else {
+            fallback
+        };
+        chosen.truncate(4);
+        chosen
+    }
+
+    async fn record_ip_success(&self, ip: &str) {
+        if !self.auto_block_bad_ips {
+            return;
+        }
+        let mut failures = self.ip_failures.write().await;
+        failures.remove(ip);
+    }
+
+    async fn mark_bad_ip(&self, ip: &str, secs: u64, reason: &str) {
+        if !self.auto_block_bad_ips {
+            return;
+        }
+        let cnt = {
+            let mut failures = self.ip_failures.write().await;
+            let entry = failures.entry(ip.to_string()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        let threshold = self.bad_ip_fail_threshold.max(1);
+        if cnt >= threshold {
+            let mut blocked = self.blocked_ips.write().await;
+            if blocked.insert(ip.to_string()) {
+                eprintln!(
+                    "[Pool] Clean IP {ip} blocked for this session after {cnt} failures ({reason}) — saved config untouched"
+                );
+            }
+            return;
+        }
+        let until = Instant::now() + Duration::from_secs(secs);
+        let mut guard = self.bad_ips.write().await;
+        let already = guard.get(ip).map(|u| Instant::now() < *u).unwrap_or(false);
+        guard.insert(ip.to_string(), until);
+        if !already {
+            eprintln!("[Pool] Clean IP {ip} cooldown {secs}s (failure {cnt}/{threshold}: {reason})");
+        }
+    }
+
     /// Sends a POST to either Cloudflare Worker/Pages or Google Apps Script.
     async fn post_json(&self, script_id: &str, body: &[u8]) -> Result<(u16, String), String> {
         if let Some((ref default_host, ref default_path)) = self.cf_endpoint {
@@ -338,32 +519,154 @@ impl FrontingTransport {
                 .endpoint_ips
                 .get(script_id)
                 .unwrap_or(&self.clean_ips);
-            let addr = if !ep_pool.is_empty() {
-                let idx = self.ip_idx.fetch_add(1, Ordering::Relaxed) % ep_pool.len();
-                let ip = &ep_pool[idx];
-                format!("{ip}:443")
-                    .parse()
-                    .map_err(|e| format!("Invalid clean_ip '{ip}': {e}"))?
-            } else {
-                let target = format!("{cf_host}:443");
-                let mut addrs = lookup_host(&target)
-                    .await
-                    .map_err(|e| format!("DNS error for {cf_host}: {e}"))?;
-                addrs
-                    .find(|a| a.is_ipv4())
-                    .ok_or_else(|| format!("No IPv4 address found for {cf_host}"))?
-            };
             let sni = if !self.custom_sni.is_empty() {
                 self.custom_sni.as_str()
             } else {
                 cf_host
             };
+
+            if !ep_pool.is_empty() {
+                let candidates = self.pick_candidate_ips(ep_pool).await;
+                let total = candidates.len();
+                let mut last_err: Option<String> = None;
+                let mut last_resp: Option<(u16, String)> = None;
+
+                for (attempt, ip) in candidates.iter().enumerate() {
+                    let addr: SocketAddr = match format!("{ip}:443").parse() {
+                        Ok(a) => a,
+                        Err(e) => {
+                            let msg = format!("Invalid clean_ip '{ip}': {e}");
+                            self.mark_bad_ip(ip, 300, "invalid IP").await;
+                            last_err = Some(msg);
+                            continue;
+                        }
+                    };
+                    log_debug!("HTTP relay -> {addr} (Host: {cf_host}, Path: {cf_path}, SNI: {sni}, frag: {})", self.fragment.enabled);
+                    match self
+                        .single_request(addr, sni, "POST", cf_host, cf_path, Some(body))
+                        .await
+                    {
+                        Ok((status, _, resp_body)) => {
+                            log_trace!("HTTP relay <- status={status}, body_len={}", resp_body.len());
+                            let edge_reject = status == 403
+                                || status == 429
+                                || matches!(status, 502 | 503 | 504 | 520..=530);
+                            if edge_reject && attempt + 1 < total {
+                                let secs = if status == 403 { 300 } else { 60 };
+                                self.mark_bad_ip(ip, secs, &format!("HTTP {status}")).await;
+                                last_resp = Some((status, resp_body));
+                                continue;
+                            }
+                            if edge_reject {
+                                let secs = if status == 403 { 300 } else { 60 };
+                                self.mark_bad_ip(ip, secs, &format!("HTTP {status}")).await;
+                            } else {
+                                self.record_ip_success(ip).await;
+                            }
+                            return Ok((status, resp_body));
+                        }
+                        Err(e) => {
+                            self.mark_bad_ip(ip, 60, &e).await;
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                if let Some(resp) = last_resp {
+                    return Ok(resp);
+                }
+                return Err(last_err.unwrap_or_else(|| "All clean IPs failed".to_string()));
+            }
+
+            let target = format!("{cf_host}:443");
+            let mut addrs = lookup_host(&target)
+                .await
+                .map_err(|e| format!("DNS error for {cf_host}: {e}"))?;
+            let addr = addrs
+                .find(|a| a.is_ipv4())
+                .ok_or_else(|| format!("No IPv4 address found for {cf_host}"))?;
             log_debug!("HTTP relay -> {addr} (Host: {cf_host}, Path: {cf_path}, SNI: {sni}, frag: {})", self.fragment.enabled);
             let (status, _, resp_body) = self
                 .single_request(addr, sni, "POST", cf_host, cf_path, Some(body))
                 .await?;
             log_trace!("HTTP relay <- status={status}, body_len={}", resp_body.len());
             return Ok((status, resp_body));
+        }
+
+        if !self.clean_ips.is_empty() {
+            let candidates = self.pick_candidate_ips(&self.clean_ips).await;
+            let total = candidates.len();
+            let mut last_err: Option<String> = None;
+            let mut last_resp: Option<(u16, String)> = None;
+            for (attempt, ip) in candidates.iter().enumerate() {
+                let addr: SocketAddr = match format!("{ip}:443").parse() {
+                    Ok(a) => a,
+                    Err(e) => {
+                        self.mark_bad_ip(ip, 300, "invalid IP").await;
+                        last_err = Some(format!("Invalid clean_ip '{ip}': {e}"));
+                        continue;
+                    }
+                };
+                let sni = self.next_sni();
+                let path = format!("/macros/s/{script_id}/exec");
+                match self
+                    .single_request(addr, sni, "POST", "script.google.com", &path, Some(body))
+                    .await
+                {
+                    Ok((status, headers, resp_body)) => {
+                        if status == 302 || status == 301 || status == 307 {
+                            let Some(location) = headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                                .map(|(_, v)| v.as_str())
+                            else {
+                                return Err("Redirect missing Location header".to_string());
+                            };
+                            let (redir_host, redir_path) = parse_https_url(location)
+                                .ok_or_else(|| format!("Unsupported redirect URL: {location}"))?;
+                            match self
+                                .single_request(addr, sni, "GET", &redir_host, &redir_path, None)
+                                .await
+                            {
+                                Ok((final_status, _, final_body)) => {
+                                    if matches!(final_status, 403 | 429 | 500..=599) {
+                                        self.mark_bad_ip(ip, 60, &format!("HTTP {final_status}")).await;
+                                        if attempt + 1 < total {
+                                            last_resp = Some((final_status, final_body));
+                                            continue;
+                                        }
+                                    } else {
+                                        self.record_ip_success(ip).await;
+                                    }
+                                    return Ok((final_status, final_body));
+                                }
+                                Err(e) => {
+                                    self.mark_bad_ip(ip, 60, &e).await;
+                                    last_err = Some(e);
+                                    continue;
+                                }
+                            }
+                        }
+                        if matches!(status, 403 | 429 | 500..=599) {
+                            self.mark_bad_ip(ip, 60, &format!("HTTP {status}")).await;
+                            if attempt + 1 < total {
+                                last_resp = Some((status, resp_body));
+                                continue;
+                            }
+                        } else {
+                            self.record_ip_success(ip).await;
+                        }
+                        return Ok((status, resp_body));
+                    }
+                    Err(e) => {
+                        self.mark_bad_ip(ip, 60, &e).await;
+                        last_err = Some(e);
+                    }
+                }
+            }
+            if let Some(resp) = last_resp {
+                return Ok(resp);
+            }
+            return Err(last_err.unwrap_or_else(|| "All clean IPs failed".to_string()));
         }
 
         let sni = self.next_sni();
@@ -600,7 +903,7 @@ impl RelayClient {
     ) -> Self {
         let ep_ips = Self::build_http_endpoint_ips(&config, backend, &urls);
         let custom_sni = config.custom_sni_override_for(backend);
-        let transport = Arc::new(FrontingTransport::with_endpoint_ips(
+        let transport = Arc::new(FrontingTransport::with_endpoint_ips_policy(
             fallback_ips.clone(),
             ep_ips,
             vec![],
@@ -608,6 +911,8 @@ impl RelayClient {
             Some((fallback_host.clone(), fallback_path.clone())),
             fragment,
             config.request_timeout_secs,
+            config.auto_block_bad_ips,
+            config.bad_ip_fail_threshold,
         ));
         let endpoints = Arc::new(Self::build_http_endpoints(
             urls,
@@ -676,10 +981,12 @@ impl RelayClient {
     }
 
     pub fn new(config: Arc<Config>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let transport = Arc::new(FrontingTransport::new(
+        let transport = Arc::new(FrontingTransport::new_with_policy(
             config.effective_google_clean_ips(),
             config.sni_pool.clone(),
             config.request_timeout_secs,
+            config.auto_block_bad_ips,
+            config.bad_ip_fail_threshold,
         ));
 
         let ids = config.parsed_script_ids();
@@ -984,10 +1291,16 @@ async fn send_to_endpoint(
         .await
         .map_err(|e| SendFailure::Cooldown(60, e))?;
 
-    if status_code == 404 || status_code == 401 || status_code == 403 {
+    if status_code == 404 || status_code == 401 {
         return Err(SendFailure::Dead(format!(
             "HTTP {status_code} from relay"
         )));
+    }
+    if status_code == 403 {
+        return Err(SendFailure::Cooldown(
+            30,
+            "HTTP 403 from relay (edge IP or WAF block)".into(),
+        ));
     }
     if status_code == 429 {
         return Err(SendFailure::Cooldown(60, "HTTP 429 rate limited".into()));

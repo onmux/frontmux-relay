@@ -516,6 +516,12 @@ pub struct Config {
     /// Google-owned domains tunneled directly via Clean IP + SNI without Apps Script quota.
     #[serde(default = "default_direct_domains")]
     pub direct_domains: Vec<String>,
+    /// Domains forwarded as raw TCP passthrough without MITM or relay (e.g. googlevideo.com).
+    #[serde(default = "default_passthrough_hosts")]
+    pub passthrough_hosts: Vec<String>,
+    /// Optional TLS ClientHello fragmentation for passthrough_hosts.
+    #[serde(default = "default_passthrough_fragment")]
+    pub passthrough_fragment: TlsFragmentConfig,
     /// Optional custom IPv4 CIDR ranges for --scan-ip.
     #[serde(default)]
     pub scan_cidrs: Vec<String>,
@@ -567,6 +573,27 @@ pub struct Config {
     pub supabase_scanner_provider: ScannerProvider,
     #[serde(default)]
     pub url_provider_cache: HashMap<String, Vec<String>>,
+
+    /// Automatically block bad Clean/Manual IPs in memory after N consecutive failures.
+    #[serde(default = "default_true")]
+    pub auto_block_bad_ips: bool,
+    /// Number of consecutive failures before a Clean/Manual IP is blocked for the session.
+    #[serde(default = "default_bad_ip_fail_threshold")]
+    pub bad_ip_fail_threshold: u32,
+    /// Maximum number of Clean IPs to keep & save from the scanner.
+    #[serde(default = "default_clean_ip_count")]
+    pub clean_ip_count: usize,
+    /// Max concurrent streams per Mux WebSocket tunnel (0 = Auto: CF 5, Render/Custom 16; 1..=128 = custom cap).
+    #[serde(default)]
+    pub mux_max_streams: usize,
+}
+
+fn default_bad_ip_fail_threshold() -> u32 {
+    3
+}
+
+fn default_clean_ip_count() -> usize {
+    5
 }
 
 fn default_true() -> bool {
@@ -613,13 +640,26 @@ fn default_direct_domains() -> Vec<String> {
         "youtube.com".to_string(),
         "youtu.be".to_string(),
         "ytimg.com".to_string(),
-        "googlevideo.com".to_string(),
         "gstatic.com".to_string(),
         "googleapis.com".to_string(),
         "googleusercontent.com".to_string(),
         "ggpht.com".to_string(),
         "gmail.com".to_string(),
     ]
+}
+
+fn default_passthrough_hosts() -> Vec<String> {
+    Vec::new()
+}
+
+fn default_passthrough_fragment() -> TlsFragmentConfig {
+    TlsFragmentConfig {
+        enabled: true,
+        min_len: 10,
+        max_len: 30,
+        min_delay_ms: 2,
+        max_delay_ms: 6,
+    }
 }
 
 fn default_ca_dir() -> String {
@@ -713,6 +753,8 @@ impl Default for Config {
             scanned_clean_ips: vec![],
             sni_pool: default_sni_pool(),
             direct_domains: default_direct_domains(),
+            passthrough_hosts: default_passthrough_hosts(),
+            passthrough_fragment: default_passthrough_fragment(),
             scan_cidrs: vec![],
             ca_dir: default_ca_dir(),
             batch_window_ms: default_batch_window_ms(),
@@ -736,6 +778,10 @@ impl Default for Config {
             render_scanner_provider: ScannerProvider::Auto,
             supabase_scanner_provider: ScannerProvider::Auto,
             url_provider_cache: HashMap::new(),
+            auto_block_bad_ips: true,
+            bad_ip_fail_threshold: default_bad_ip_fail_threshold(),
+            clean_ip_count: default_clean_ip_count(),
+            mux_max_streams: 0,
         }
     }
 }
@@ -813,6 +859,18 @@ impl Config {
             return false;
         }
         self.direct_domains.iter().any(|d| {
+            let pat = d.trim().trim_start_matches("*.").to_lowercase();
+            !pat.is_empty() && (h == pat || h.ends_with(&format!(".{pat}")))
+        })
+    }
+
+    /// Returns true if the host should pass through raw TCP directly (bypassing MITM and relay).
+    pub fn is_passthrough_host(&self, host: &str) -> bool {
+        let h = host.split(':').next().unwrap_or(host).trim().to_lowercase();
+        if h.is_empty() {
+            return false;
+        }
+        self.passthrough_hosts.iter().any(|d| {
             let pat = d.trim().trim_start_matches("*.").to_lowercase();
             !pat.is_empty() && (h == pat || h.ends_with(&format!(".{pat}")))
         })
@@ -1080,41 +1138,58 @@ fn collect_value_strings(val: &Option<Value>, out: &mut Vec<String>) {
     }
 }
 
-fn extract_script_ids_from_text(input: &str) -> Vec<String> {
+pub fn extract_script_ids_from_text(input: &str) -> Vec<String> {
     let mut ids = Vec::new();
 
-    for token in input.split(|c: char| {
-        c == ',' || c == '\n' || c == '\r' || c == '/' || c == ';' || c.is_whitespace()
-    }) {
-        let trimmed = token.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if matches!(
-            trimmed,
-            "https:" | "http:" | "script.google.com" | "macros" | "s" | "exec" | "dev"
-        ) {
+    for entry in input.split(|c: char| c == ',' || c == ';' || c == '\n' || c == '\r' || c.is_whitespace()) {
+        let entry = entry.trim();
+        if entry.is_empty() {
             continue;
         }
 
-        let positions: Vec<usize> = trimmed.match_indices("AKfycb").map(|(idx, _)| idx).collect();
-        if positions.len() > 1 {
-            for w in 0..positions.len() {
-                let start = positions[w];
-                let end = if w + 1 < positions.len() {
-                    positions[w + 1]
-                } else {
-                    trimmed.len()
-                };
-                let part = trimmed[start..end].trim_matches(|c| c == '-' || c == '_');
-                if part.len() >= 10 {
-                    ids.push(part.to_string());
+        // Full Apps Script Web App URL: .../macros/s/<SCRIPT_ID>/exec (or /a/<domain>/macros/s/<SCRIPT_ID>/exec)
+        if let Some(pos) = entry.find("/macros/") {
+            if let Some(s_pos) = entry[pos..].find("/s/") {
+                let after = &entry[pos + s_pos + 3..];
+                let seg = after.split(|c| c == '/' || c == '?' || c == '#').next().unwrap_or("");
+                let clean = seg.trim_matches(|c| c == '-' || c == '_');
+                if clean.len() >= 10 {
+                    ids.push(clean.to_string());
+                    continue;
                 }
             }
-        } else {
-            let clean = trimmed.trim_matches(|c| c == '-' || c == '_');
-            if clean.len() >= 10 {
-                ids.push(clean.to_string());
+        }
+
+        for token in entry.split('/') {
+            let trimmed = token.trim();
+            if trimmed.is_empty()
+                || matches!(
+                    trimmed,
+                    "https:" | "http:" | "script.google.com" | "macros" | "s" | "exec" | "dev"
+                )
+            {
+                continue;
+            }
+
+            let positions: Vec<usize> = trimmed.match_indices("AKfycb").map(|(idx, _)| idx).collect();
+            if positions.len() > 1 {
+                for w in 0..positions.len() {
+                    let start = positions[w];
+                    let end = if w + 1 < positions.len() {
+                        positions[w + 1]
+                    } else {
+                        trimmed.len()
+                    };
+                    let part = trimmed[start..end].trim_matches(|c| c == '-' || c == '_');
+                    if part.len() >= 10 {
+                        ids.push(part.to_string());
+                    }
+                }
+            } else {
+                let clean = trimmed.trim_matches(|c| c == '-' || c == '_');
+                if clean.len() >= 10 {
+                    ids.push(clean.to_string());
+                }
             }
         }
     }
@@ -1154,6 +1229,26 @@ impl Config {
 
     pub fn effective_render_ws_mux(&self) -> bool {
         self.render_transport == CfTransport::Websocket && self.render_ws_mux
+    }
+
+    pub fn effective_mux_max_streams(&self, backend: RelayBackend) -> usize {
+        if self.mux_max_streams > 0 {
+            self.mux_max_streams.clamp(1, 128)
+        } else {
+            match backend {
+                RelayBackend::Cloudflare => 5,
+                RelayBackend::Render | RelayBackend::Custom => 16,
+                _ => 5,
+            }
+        }
+    }
+
+    pub fn mux_max_streams_label(&self) -> String {
+        if self.mux_max_streams == 0 {
+            "Auto (CF: 5, Render/VPS: 16)".to_string()
+        } else {
+            format!("{} streams/tunnel", self.mux_max_streams.clamp(1, 128))
+        }
     }
 
     pub fn scanned_pool(&self, target: ScanTarget) -> &[String] {

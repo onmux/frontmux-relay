@@ -215,11 +215,11 @@ impl ScanMode {
     pub fn default_concurrency(&self) -> usize {
         match self {
             Self::Blink => 48,
-            Self::Quick => 44,
-            Self::Standard => 40,
-            Self::Deep => 48,
-            Self::Bathyal => 48,
-            Self::Abyssal => 48,
+            Self::Quick => 48,
+            Self::Standard => 48,
+            Self::Deep => 56,
+            Self::Bathyal => 60,
+            Self::Abyssal => 60,
         }
     }
 
@@ -285,17 +285,20 @@ pub async fn run_smart_scanner(
     let connector = TlsConnector::from(tls_cfg);
 
     let target_label = target.display_name();
-    let interactive_stop = matches!(mode, ScanMode::Bathyal | ScanMode::Abyssal);
+    let interactive_stop = matches!(
+        mode,
+        ScanMode::Standard | ScanMode::Deep | ScanMode::Bathyal | ScanMode::Abyssal
+    );
     let stop_flag = Arc::new(AtomicBool::new(false));
 
     if mode == ScanMode::Abyssal {
         println!(
-            "[Scan] Mode: abyssal (+1500 continuous) | Target: {} (concurrency: {}, SNI: {}, frag: {})",
+            "[Scan] Mode: abyssal (continuous) | Target: {} (conc: {}, SNI: {}, frag: {})",
             target_label, concurrency, format!("{} (+{} pool)", sni_list[0], sni_list.len().saturating_sub(1)), fragment.enabled
         );
     } else {
         println!(
-            "[Scan] Mode: {} | Target: {} ({} IPs, concurrency: {}, SNI: {}, frag: {})",
+            "[Scan] Mode: {} | Target: {} ({} IPs, conc: {}, SNI: {}, frag: {})",
             mode.as_str(),
             target_label,
             count,
@@ -305,10 +308,62 @@ pub async fn run_smart_scanner(
         );
     }
 
-    if interactive_stop {
-        println!("[Scan] Press Ctrl+S + Enter (or type 's' + Enter) anytime to stop & save found IPs.");
+    let _tty_guard = if interactive_stop {
+        let guard = RawTtyGuard::enter();
+        if guard.is_raw() {
+            println!("[Scan] Press Ctrl+S or 's' anytime to stop & save found IPs.");
+        } else {
+            println!("[Scan] Press Ctrl+S or 's' + Enter anytime to stop & save found IPs.");
+        }
         let stop_stdin = stop_flag.clone();
+        let raw_mode = guard.is_raw();
         std::thread::spawn(move || {
+            if raw_mode {
+                #[cfg(unix)]
+                {
+                    use std::io::Read;
+                    if let Ok(mut tty) = std::fs::OpenOptions::new().read(true).open("/dev/tty") {
+                        let mut buf = [0u8; 1];
+                        while !stop_stdin.load(Ordering::Relaxed) {
+                            match tty.read(&mut buf) {
+                                Ok(0) => continue,
+                                Ok(_) => {
+                                    let b = buf[0];
+                                    if b == 0x13 || b == b's' || b == b'S' || b == b'q' || b == b'Q' {
+                                        println!("[Scan] Stop requested. Finishing active probes & saving...");
+                                        stop_stdin.store(true, Ordering::SeqCst);
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        return;
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    use std::io::Read;
+                    let mut stdin = std::io::stdin();
+                    let mut buf = [0u8; 1];
+                    while !stop_stdin.load(Ordering::Relaxed) {
+                        if win_console_wait_input(200) {
+                            match stdin.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let b = buf[0];
+                                    if b == 0x13 || b == b's' || b == b'S' || b == b'q' || b == b'Q' {
+                                        println!("[Scan] Stop requested. Finishing active probes & saving...");
+                                        stop_stdin.store(true, Ordering::SeqCst);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
             let mut line = String::new();
             while !stop_stdin.load(Ordering::Relaxed) {
                 line.clear();
@@ -321,7 +376,7 @@ pub async fn run_smart_scanner(
                         let has_ctrl_s = line.as_bytes().contains(&0x13);
                         let cmd = line.trim().to_lowercase();
                         if has_ctrl_s || cmd == "s" || cmd == "stop" || cmd == "q" || cmd == "quit" {
-                            println!("[Scan] Stop requested. Finishing active probes & saving found IPs...");
+                            println!("[Scan] Stop requested. Finishing active probes & saving...");
                             stop_stdin.store(true, Ordering::SeqCst);
                             break;
                         }
@@ -330,7 +385,10 @@ pub async fn run_smart_scanner(
                 }
             }
         });
-    }
+        Some(guard)
+    } else {
+        None
+    };
 
     match target {
         ScanTarget::Google => println!("[Scan] Stages: TCP -> TLS (Front SNI) -> HTTP 200/302 -> Stability Pass"),
@@ -391,7 +449,7 @@ pub async fn run_smart_scanner(
                 if done % 25 == 0 || (mode != ScanMode::Abyssal && done == total_wave) {
                     if interactive_stop {
                         println!(
-                            "[Scan] Progress: {done}{} (found: {}) [Ctrl+S or 's'+Enter to stop & save]",
+                            "[Scan] Progress: {done}{} (found: {}) [Ctrl+S / 's': stop & save]",
                             if mode == ScanMode::Abyssal { String::new() } else { format!("/{total_wave}") },
                             found_counter.load(Ordering::Relaxed)
                         );
@@ -418,6 +476,7 @@ pub async fn run_smart_scanner(
     }
 
     stop_flag.store(true, Ordering::SeqCst);
+    drop(_tty_guard);
 
     if initial_clean.is_empty() {
         return Vec::new();
@@ -425,28 +484,39 @@ pub async fn run_smart_scanner(
 
     initial_clean.sort_by_key(|r| r.total_ms);
 
-    let shortlist_len = initial_clean.len().min(if interactive_stop { 15 } else { 12 });
+    let shortlist_len = initial_clean.len().min(30);
     println!("[Scan] Verifying stability & jitter on top {shortlist_len} candidates...");
-    let mut verified = Vec::with_capacity(shortlist_len);
+    let mut verify_handles = Vec::with_capacity(shortlist_len);
 
     for mut cand in initial_clean.into_iter().take(shortlist_len) {
-        if let Ok(ip) = cand.ip.parse::<Ipv4Addr>() {
+        let conn = connector.clone();
+        verify_handles.push(tokio::spawn(async move {
+            let ip = cand.ip.parse::<Ipv4Addr>().ok()?;
             let mut samples = vec![cand.total_ms];
             let mut passed = 1usize;
             for _ in 0..2 {
-                if let Some(p2) = probe_single_ip(ip, target, &cand.sni, fragment, &connector).await {
+                if let Some(p2) = probe_single_ip(ip, target, &cand.sni, fragment, &conn).await {
                     samples.push(p2.total_ms);
                     passed += 1;
                 }
             }
-            if passed >= 2 {
+            if passed == 3 {
                 let min_v = *samples.iter().min().unwrap_or(&cand.total_ms);
                 let max_v = *samples.iter().max().unwrap_or(&cand.total_ms);
                 let avg_v = samples.iter().sum::<u64>() / (samples.len() as u64);
                 cand.total_ms = avg_v;
                 cand.jitter_ms = max_v.saturating_sub(min_v);
-                verified.push(cand);
+                Some(cand)
+            } else {
+                None
             }
+        }));
+    }
+
+    let mut verified = Vec::with_capacity(shortlist_len);
+    for h in verify_handles {
+        if let Ok(Some(c)) = h.await {
+            verified.push(c);
         }
     }
 
@@ -464,7 +534,7 @@ async fn probe_single_ip(
     let addr = SocketAddr::from((ip, 443));
     let started = Instant::now();
 
-    let tcp = tokio::time::timeout(Duration::from_millis(1600), TcpStream::connect(addr))
+    let tcp = tokio::time::timeout(Duration::from_millis(1200), TcpStream::connect(addr))
         .await
         .ok()?
         .ok()?;
@@ -474,7 +544,7 @@ async fn probe_single_ip(
     let frag_stream = FragmentStream::new(tcp, fragment);
     let server_name = ServerName::try_from(sni.to_string()).ok()?;
     let mut tls = tokio::time::timeout(
-        Duration::from_millis(2400),
+        Duration::from_millis(1800),
         connector.connect(server_name, frag_stream),
     )
     .await
@@ -494,7 +564,7 @@ async fn probe_single_ip(
         }
     };
 
-    tokio::time::timeout(Duration::from_millis(2000), async {
+    tokio::time::timeout(Duration::from_millis(1500), async {
         tls.write_all(probe_req.as_bytes()).await?;
         tls.flush().await
     })
@@ -506,7 +576,7 @@ async fn probe_single_ip(
     let mut full_buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
     for _ in 0..4 {
-        match tokio::time::timeout(Duration::from_millis(1500), tls.read(&mut chunk)).await {
+        match tokio::time::timeout(Duration::from_millis(1200), tls.read(&mut chunk)).await {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => {
                 full_buf.extend_from_slice(&chunk[..n]);
@@ -542,20 +612,18 @@ async fn probe_single_ip(
         ScanTarget::Cloudflare => {
             if status == 200 && resp_text.contains("colo=") {
                 extract_colo(&resp_text).unwrap_or_else(|| "CF".to_string())
-            } else if resp_text.to_lowercase().contains("server: cloudflare") || resp_text.to_lowercase().contains("cf-ray:") {
-                "CF".to_string()
             } else {
                 return None;
             }
         }
         ScanTarget::Fastly => {
-            if !(100..600).contains(&status) {
+            if !(200..500).contains(&status) || matches!(status, 403 | 407 | 429 | 451) {
                 return None;
             }
             "FSL".to_string()
         }
         ScanTarget::Vercel => {
-            if !(100..600).contains(&status) {
+            if !(200..500).contains(&status) || matches!(status, 403 | 407 | 429 | 451) {
                 return None;
             }
             "VRC".to_string()
@@ -769,4 +837,143 @@ pub async fn check_behind_cloudflare(raw_url: &str) -> Result<bool, String> {
         return Err("Relay URL is empty".to_string());
     }
     Ok(detect_url_provider(trimmed).await == Some(ScanTarget::Cloudflare))
+}
+
+#[cfg(windows)]
+mod win_tty {
+    use std::ffi::c_void;
+    pub const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    pub const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
+    pub const ENABLE_LINE_INPUT: u32 = 0x0002;
+    pub const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    pub const ENABLE_WINDOW_INPUT: u32 = 0x0008;
+    pub const ENABLE_MOUSE_INPUT: u32 = 0x0010;
+
+    extern "system" {
+        pub fn GetStdHandle(nStdHandle: u32) -> *mut c_void;
+        pub fn GetConsoleMode(hConsoleHandle: *mut c_void, lpMode: *mut u32) -> i32;
+        pub fn SetConsoleMode(hConsoleHandle: *mut c_void, dwMode: u32) -> i32;
+        pub fn WaitForSingleObject(hHandle: *mut c_void, dwMilliseconds: u32) -> u32;
+    }
+}
+
+#[cfg(windows)]
+fn win_console_wait_input(timeout_ms: u32) -> bool {
+    unsafe {
+        let h = win_tty::GetStdHandle(win_tty::STD_INPUT_HANDLE);
+        if h.is_null() || h == ((-1isize) as *mut std::ffi::c_void) {
+            return false;
+        }
+        win_tty::WaitForSingleObject(h, timeout_ms) == 0
+    }
+}
+
+struct RawTtyGuard {
+    #[cfg(unix)]
+    saved_mode: Option<String>,
+    #[cfg(windows)]
+    saved_win_mode: Option<u32>,
+    #[cfg(not(any(unix, windows)))]
+    _unused: (),
+}
+
+impl RawTtyGuard {
+    #[cfg(unix)]
+    fn enter() -> Self {
+        use std::process::{Command, Stdio};
+        let saved = std::fs::OpenOptions::new()
+            .read(true)
+            .open("/dev/tty")
+            .ok()
+            .and_then(|tty| {
+                Command::new("stty")
+                    .arg("-g")
+                    .stdin(Stdio::from(tty))
+                    .output()
+                    .ok()
+            })
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if let Some(ref _mode) = saved {
+            for args in [
+                vec!["-icanon", "-echo", "-ixon", "min", "0", "time", "2"],
+                vec!["-icanon", "-echo", "-ixon"],
+            ] {
+                if let Ok(tty) = std::fs::OpenOptions::new().read(true).open("/dev/tty") {
+                    let ok = Command::new("stty")
+                        .args(&args)
+                        .stdin(Stdio::from(tty))
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if ok {
+                        return Self { saved_mode: saved };
+                    }
+                }
+            }
+        }
+        Self { saved_mode: None }
+    }
+
+    #[cfg(windows)]
+    fn enter() -> Self {
+        unsafe {
+            let h = win_tty::GetStdHandle(win_tty::STD_INPUT_HANDLE);
+            if !h.is_null() && h != ((-1isize) as *mut std::ffi::c_void) {
+                let mut mode: u32 = 0;
+                if win_tty::GetConsoleMode(h, &mut mode) != 0 {
+                    let raw = mode
+                        & !(win_tty::ENABLE_LINE_INPUT
+                            | win_tty::ENABLE_ECHO_INPUT
+                            | win_tty::ENABLE_PROCESSED_INPUT
+                            | win_tty::ENABLE_WINDOW_INPUT
+                            | win_tty::ENABLE_MOUSE_INPUT);
+                    if win_tty::SetConsoleMode(h, raw) != 0 {
+                        return Self { saved_win_mode: Some(mode) };
+                    }
+                }
+            }
+        }
+        Self { saved_win_mode: None }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn enter() -> Self {
+        Self { _unused: () }
+    }
+
+    fn is_raw(&self) -> bool {
+        #[cfg(unix)]
+        { self.saved_mode.is_some() }
+        #[cfg(windows)]
+        { self.saved_win_mode.is_some() }
+        #[cfg(not(any(unix, windows)))]
+        { false }
+    }
+}
+
+impl Drop for RawTtyGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(ref mode) = self.saved_mode {
+            use std::process::{Command, Stdio};
+            if let Ok(tty) = std::fs::OpenOptions::new().read(true).open("/dev/tty") {
+                let _ = Command::new("stty")
+                    .arg(mode)
+                    .stdin(Stdio::from(tty))
+                    .status();
+            }
+        }
+        #[cfg(windows)]
+        if let Some(mode) = self.saved_win_mode {
+            unsafe {
+                let h = win_tty::GetStdHandle(win_tty::STD_INPUT_HANDLE);
+                if !h.is_null() && h != ((-1isize) as *mut std::ffi::c_void) {
+                    let _ = win_tty::SetConsoleMode(h, mode);
+                }
+            }
+        }
+    }
 }

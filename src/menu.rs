@@ -7,11 +7,31 @@ fn mask_secret(s: &str) -> String {
     if t.is_empty() {
         "(empty)".to_string()
     } else if t == "CHANGE_ME_AUTH_KEY" {
-        "CHANGE_ME_AUTH_KEY (not set)".to_string()
-    } else if t.len() <= 6 {
-        "***".to_string()
+        "AUTH_KEY (not set)".to_string()
     } else {
-        format!("{}...{}", &t[..3], &t[t.len() - 2..])
+        let chars: Vec<char> = t.chars().collect();
+        if chars.len() <= 6 {
+            "***".to_string()
+        } else {
+            let head: String = chars[..3].iter().collect();
+            let tail: String = chars[chars.len() - 2..].iter().collect();
+            format!("{head}...{tail}")
+        }
+    }
+}
+
+fn prompt_auth_key(label: &str, cur: &str) -> Result<Nav, io::Error> {
+    loop {
+        match prompt_nav(label, cur)? {
+            Nav::Val(v) => {
+                if !v.is_ascii() {
+                    println!("  [WARN] Auth Key must use ASCII characters only (no Persian/Unicode).");
+                    continue;
+                }
+                return Ok(Nav::Val(v));
+            }
+            other => return Ok(other),
+        }
     }
 }
 
@@ -48,14 +68,14 @@ pub async fn run_interactive_menu(config_path: &str) -> Result<bool, Box<dyn std
     loop {
         print_main_header(&config, config_path);
         println!("  [1] Start Proxy Now");
-        println!("  [2] Select Active Engine (Built-in or Custom)");
-        println!("  [3] Manage Custom Relays (Add / Edit / Delete)");
+        println!("  [2] Select Active Engine");
+        println!("  [3] Manage Custom Relays (Add/Edit/Del)");
         println!("  [4] Configure Active Engine Settings");
         println!("  [5] Network, Ports & Log Settings");
         println!("  [6] Tools (IP Scanner & HTTPS CA)");
-        println!("  [7] Help & Setup Guide (All Relays + VPS + CA)");
+        println!("  [7] Help & Setup Guide");
         println!("  [8] About frontmux-relay");
-        println!("  [9] Reset Settings (Network Defaults / Factory Reset)");
+        println!("  [9] Reset Settings (Network / Factory)");
         println!("  [0] Close");
         println!();
 
@@ -104,7 +124,8 @@ pub async fn run_interactive_menu(config_path: &str) -> Result<bool, Box<dyn std
                                 )
                                 .await;
                                 if !res.is_empty() {
-                                    let top: Vec<String> = res.iter().take(5).map(|r| r.ip.clone()).collect();
+                                    let save_limit = config.clean_ip_count.max(1);
+                                    let top: Vec<String> = res.iter().take(save_limit).map(|r| r.ip.clone()).collect();
                                     config.set_scanned_pool(target, top);
                                     changed = true;
                                 }
@@ -145,10 +166,11 @@ pub async fn run_interactive_menu(config_path: &str) -> Result<bool, Box<dyn std
                                 )
                                 .await;
                                 if !res.is_empty() {
+                                    let save_limit = config.clean_ip_count.max(1);
                                     let top: Vec<String> = if mode == ScanMode::Abyssal {
                                         res.iter().map(|r| r.ip.clone()).collect()
                                     } else {
-                                        res.iter().take(5).map(|r| r.ip.clone()).collect()
+                                        res.iter().take(save_limit).map(|r| r.ip.clone()).collect()
                                     };
                                     config.set_scanned_pool(target, top.clone());
                                     println!("[OK] Saved {} {} Scanned Clean IPs.", top.len(), target.display_name());
@@ -251,20 +273,20 @@ fn print_main_header(config: &Config, config_path: &str) {
     };
 
     println!();
-    println!("============================================================");
-    println!(" frontmux-relay v{APP_VERSION} - Multi-Backend Proxy Console");
-    println!("============================================================");
+    println!("  ==============================================");
+    println!("   frontmux-relay v{APP_VERSION} - Proxy Console");
+    println!("  ==============================================");
     println!("  Config File   : {config_path}");
     println!("  Active Engine : {engine_label}");
     println!("  Listen Mode   : {listen_str}");
     println!("  Log Level     : {}", config.log_level);
     println!("  Custom Relays : {} saved", config.custom_relays.len());
     if needs_initial_setup(config) {
-        println!("  [!] Setup Notice: Configure your engine [4] or add a Custom Relay [3] first!");
+        println!("  [!] Setup: configure engine [4] or custom [3].");
     } else {
-        println!("  [OK] Engine configured. Press [1] to Start or [7] for Help.");
+        println!("  [OK] Ready. Press [1] to Start or [7] for Help.");
     }
-    println!("------------------------------------------------------------");
+    println!("  ----------------------------------------------");
 }
 
 fn select_or_create_preset_custom(
@@ -314,17 +336,18 @@ fn menu_select_engine(
             .collect();
 
         println!();
-        println!("--- Select Active Engine (Ordered by Popularity) ---");
-        println!("  [1]  cloudflare         (Workers/Pages - Zero-CA WebSocket / HTTP + Mux)");
-        println!("  [2]  google_apps_script (Apps Script Pool + Direct Google Fronting)");
-        println!("  [3]  render             (Render Web Service - Zero-CA WebSocket / HTTP + Mux)");
-        println!("  [4]  vercel             (Vercel Edge HTTP/Batch Relay)");
-        println!("  [5]  netlify            (Netlify Edge HTTP/Batch Relay)");
-        println!("  [6]  supabase           (Supabase Edge HTTP/Batch Relay)");
-        println!("  [7]  google-cloud-run   (Google Cloud Run - Zero-CA WebSocket / HTTP + Mux)");
-        println!("  [8]  fly-io             (Fly.io Container - Zero-CA WebSocket / HTTP + Mux)");
-        println!("  [9]  deno-deploy        (Deno Deploy Edge - Zero-CA WebSocket / HTTP)");
-        println!("  [10] aws-lambda         (AWS Lambda Function URL - HTTP/Batch)");
+        println!("  --- Select Active Engine ---");
+        println!("  (WS engines work without Root CA / Zero-CA)");
+        println!("  [1]  cloudflare          Workers/Pages WS/HTTP+Mux");
+        println!("  [2]  google_apps_script  Pool + Google Fronting");
+        println!("  [3]  render              Web Service WS/HTTP+Mux");
+        println!("  [4]  vercel              Edge HTTP/Batch Relay");
+        println!("  [5]  netlify             Edge HTTP/Batch Relay");
+        println!("  [6]  supabase            Edge HTTP/Batch Relay");
+        println!("  [7]  google-cloud-run    Cloud Run WS/HTTP+Mux");
+        println!("  [8]  fly-io              Container WS/HTTP+Mux");
+        println!("  [9]  deno-deploy         Edge WS/HTTP");
+        println!("  [10] aws-lambda          Function URL HTTP/Batch");
 
         for (idx, cr) in extra_customs.iter().enumerate() {
             println!(
@@ -564,10 +587,17 @@ async fn refresh_engine_url_providers(config: &mut Config, backend: RelayBackend
     config.url_provider_cache.insert(key, detected);
 }
 
+fn provider_short_name(target: ScanTarget) -> &'static str {
+    match target {
+        ScanTarget::Cloudflare => "CF",
+        _ => target.display_name(),
+    }
+}
+
 fn view_provider_scanned_ips(config: &Config, target: ScanTarget, indices: &[usize]) {
     let ips = config.scanned_pool(target);
     println!();
-    println!("--- {} Scanned Clean IPs (Shared Pool) ---", target.display_name());
+    println!("  --- {} Scanned Clean IPs (Pool) ---", provider_short_name(target));
     println!("  URLs behind {}: {} total [{}]", target.display_name(), indices.len(), format_url_indices(indices));
     if ips.is_empty() {
         println!("  Saved IPs: (none yet — run [6] Tools -> [1] or start proxy with fresh scan)");
@@ -580,6 +610,7 @@ fn view_provider_scanned_ips(config: &Config, target: ScanTarget, indices: &[usi
     pause();
 }
 
+#[allow(dead_code)]
 async fn prompt_scanner_clean_ip_menu(
     config: &mut Config,
     backend: RelayBackend,
@@ -652,6 +683,201 @@ async fn prompt_scanner_clean_ip_menu(
                 config.set_backend_clean_ip_enabled(backend, true);
             }
             _ => println!("[WARN] Invalid choice."),
+        }
+    }
+}
+
+
+fn term_width() -> usize {
+    if let Ok(cols) = std::env::var("COLUMNS") {
+        if let Ok(n) = cols.trim().parse::<usize>() {
+            return n.clamp(50, 120);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::process::{Command, Stdio};
+        if let Ok(tty) = std::fs::OpenOptions::new().read(true).open("/dev/tty") {
+            if let Ok(out) = Command::new("stty")
+                .arg("size")
+                .stdin(Stdio::from(tty))
+                .output()
+            {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    if let Some(cols_str) = txt.split_whitespace().nth(1) {
+                        if let Ok(n) = cols_str.parse::<usize>() {
+                            return n.clamp(50, 120);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    56
+}
+
+async fn prompt_clean_ip_provider_menu(
+    config: &mut Config,
+    backend: RelayBackend,
+) -> Result<bool, io::Error> {
+    loop {
+        let provider = config.scanner_provider_for(backend);
+        println!();
+        println!("  --- Clean IP Provider ---");
+        println!("  Current: {}", provider.as_str());
+        println!("  [1] Provider: Auto (Recommended, per-URL detection)");
+        println!("  [2] Provider: Cloudflare");
+        println!("  [3] Provider: Google");
+        println!("  [4] Provider: Fastly");
+        println!("  [5] Provider: Vercel");
+        println!("  [0] Back");
+
+        let ans = prompt_line("Select provider [0-5]: ")?;
+        if is_main_menu(&ans) {
+            return Ok(true);
+        }
+        if is_back(&ans) {
+            return Ok(false);
+        }
+        match ans.as_str() {
+            "1" => {
+                config.set_scanner_provider_for(backend, ScannerProvider::Auto);
+                refresh_engine_url_providers(config, backend, true).await;
+                return Ok(false);
+            }
+            "2" => {
+                config.set_scanner_provider_for(backend, ScannerProvider::Cloudflare);
+                return Ok(false);
+            }
+            "3" => {
+                config.set_scanner_provider_for(backend, ScannerProvider::Google);
+                return Ok(false);
+            }
+            "4" => {
+                config.set_scanner_provider_for(backend, ScannerProvider::Fastly);
+                return Ok(false);
+            }
+            "5" => {
+                config.set_scanner_provider_for(backend, ScannerProvider::Vercel);
+                return Ok(false);
+            }
+            _ => println!("[WARN] Invalid choice."),
+        }
+    }
+}
+
+fn prompt_multi_clean_ips(
+    existing: &[String],
+) -> Result<Result<Vec<String>, bool>, io::Error> {
+    let mut current: Vec<String> = existing.to_vec();
+    loop {
+        let width = term_width();
+        println!();
+        println!("  Saved Manual Clean IPs ({} saved)", current.len());
+        if current.is_empty() {
+            println!("    (none)");
+        } else {
+            for (i, ip) in current.iter().enumerate() {
+                println!("    #{}: {}", i + 1, ip);
+            }
+        }
+        if width <= 68 {
+            println!("  [1] Add IP(s)   [2] Replace All   [3] Remove #");
+            println!("  [4] Clear All   [Enter/0] Done & Save");
+        } else {
+            println!("  [1] Add IP(s)   [2] Replace All   [3] Remove #   [4] Clear All   [Enter/0] Done & Save");
+        }
+        print!("  Select action [Enter to keep]: ");
+        io::stdout().flush()?;
+        let mut choice = String::new();
+        io::stdin().read_line(&mut choice)?;
+        let c = choice.trim();
+        if is_main_menu(c) {
+            return Ok(Err(true));
+        }
+        if c.is_empty() || c == "0" || c.eq_ignore_ascii_case("back") {
+            return Ok(Ok(current));
+        }
+        match c {
+            "1" => {
+                let mut idx = current.len() + 1;
+                loop {
+                    print!("  Add IP #{idx} (empty Enter to finish): ");
+                    io::stdout().flush()?;
+                    let mut line = String::new();
+                    io::stdin().read_line(&mut line)?;
+                    let trimmed = line.trim();
+                    if is_main_menu(trimmed) { return Ok(Err(true)); }
+                    if is_back(trimmed) || trimmed.is_empty() { break; }
+                    for part in split_csv(trimmed) {
+                        let ip_str = part.trim().to_string();
+                        if ip_str.parse::<std::net::Ipv4Addr>().is_ok() {
+                            if !current.contains(&ip_str) {
+                                current.push(ip_str);
+                                idx += 1;
+                            }
+                        } else {
+                            println!("  [WARN] Invalid IPv4 '{ip_str}' skipped.");
+                        }
+                    }
+                }
+            }
+            "2" => {
+                let mut replaced = Vec::new();
+                let mut idx = 1usize;
+                loop {
+                    print!("  New IP #{idx} (empty Enter to finish): ");
+                    io::stdout().flush()?;
+                    let mut line = String::new();
+                    io::stdin().read_line(&mut line)?;
+                    let trimmed = line.trim();
+                    if is_main_menu(trimmed) { return Ok(Err(true)); }
+                    if is_back(trimmed) || trimmed.is_empty() { break; }
+                    for part in split_csv(trimmed) {
+                        let ip_str = part.trim().to_string();
+                        if ip_str.parse::<std::net::Ipv4Addr>().is_ok() {
+                            if !replaced.contains(&ip_str) {
+                                replaced.push(ip_str);
+                                idx += 1;
+                            }
+                        } else {
+                            println!("  [WARN] Invalid IPv4 '{ip_str}' skipped.");
+                        }
+                    }
+                }
+                if !replaced.is_empty() {
+                    current = replaced;
+                }
+            }
+            "3" => {
+                if current.is_empty() { continue; }
+                print!("  Enter IP number to remove [1-{}]: ", current.len());
+                io::stdout().flush()?;
+                let mut line = String::new();
+                io::stdin().read_line(&mut line)?;
+                if let Ok(n) = line.trim().parse::<usize>() {
+                    if n >= 1 && n <= current.len() {
+                        current.remove(n - 1);
+                    }
+                }
+            }
+            "4" => {
+                current.clear();
+            }
+            _ => {
+                let mut added = false;
+                for part in split_csv(c) {
+                    let ip_str = part.trim().to_string();
+                    if ip_str.parse::<std::net::Ipv4Addr>().is_ok() && !current.contains(&ip_str) {
+                        current.push(ip_str);
+                        added = true;
+                    }
+                }
+                if !added {
+                    println!("[WARN] Invalid choice.");
+                }
+            }
         }
     }
 }
@@ -755,55 +981,115 @@ async fn prompt_new_or_edit_custom(
 }
 
 fn prompt_multi_script_ids(existing: &[String]) -> Result<Result<Vec<String>, bool>, io::Error> {
-    println!();
-    println!("  Current Script IDs ({} saved):", existing.len());
-    if existing.is_empty() {
-        println!("    (none)");
-    } else {
-        for (i, id) in existing.iter().enumerate() {
-            println!("    #{}: {}", i + 1, id);
-        }
-    }
-    println!("  Enter new Script ID / Web App URL #1 (or press Enter to keep existing, 'clear' to reset):");
-    let mut collected: Vec<String> = Vec::new();
-    let mut idx = 1usize;
-
+    let mut current: Vec<String> = existing.to_vec();
     loop {
-        let label = if idx == 1 {
-            "Script ID / URL #1".to_string()
+        println!();
+        println!("  Saved Script IDs ({} saved)", current.len());
+        println!("  Accepts Script ID (AKfycb...) or Web App URL");
+        if current.is_empty() {
+            println!("    (none)");
         } else {
-            format!("Script ID / URL #{idx} (empty Enter to finish)")
-        };
-        print!("  {label}: ");
+            for (i, id) in current.iter().enumerate() {
+                println!("    #{}: {}", i + 1, id);
+            }
+        }
+        println!("  [1] Add ID/URL(s)  [2] Replace All");
+        println!("  [3] Remove #       [4] Clear All");
+        println!("  [Enter/0] Done & Save");
+        print!("  Select action [Enter to keep]: ");
         io::stdout().flush()?;
-        let mut line = String::new();
-        io::stdin().read_line(&mut line)?;
-        let trimmed = line.trim();
-
-        if is_main_menu(trimmed) {
+        let mut choice = String::new();
+        io::stdin().read_line(&mut choice)?;
+        let c = choice.trim();
+        if is_main_menu(c) {
             return Ok(Err(true));
         }
-        if is_back(trimmed) {
-            return Ok(Err(false));
+        if c.is_empty() || c == "0" || c.eq_ignore_ascii_case("back") {
+            return Ok(Ok(current));
         }
-        if trimmed.is_empty() {
-            if idx == 1 {
-                return Ok(Ok(existing.to_vec()));
+        match c {
+            "1" => {
+                let mut idx = current.len() + 1;
+                loop {
+                    print!("  Add Script ID/URL #{idx} (empty Enter to finish): ");
+                    io::stdout().flush()?;
+                    let mut line = String::new();
+                    io::stdin().read_line(&mut line)?;
+                    let trimmed = line.trim();
+                    if is_main_menu(trimmed) { return Ok(Err(true)); }
+                    if is_back(trimmed) || trimmed.is_empty() { break; }
+                    let extracted = crate::config::extract_script_ids_from_text(trimmed);
+                    if extracted.is_empty() {
+                        println!("  [WARN] No valid Script ID found in input.");
+                    } else {
+                        for id in extracted {
+                            if trimmed.contains("script.google.com") {
+                                println!("  [INFO] Extracted Script ID -> {id}");
+                            }
+                            if !current.contains(&id) {
+                                current.push(id);
+                                idx += 1;
+                            } else {
+                                println!("  [INFO] Already in list: {id}");
+                            }
+                        }
+                    }
+                }
             }
-            break;
-        }
-        if idx == 1 && trimmed.eq_ignore_ascii_case("clear") {
-            return Ok(Ok(Vec::new()));
-        }
-
-        for part in split_csv(trimmed) {
-            if !collected.contains(&part) {
-                collected.push(part);
+            "2" => {
+                let mut replaced = Vec::new();
+                let mut idx = 1usize;
+                loop {
+                    print!("  New Script ID/URL #{idx} (empty Enter to finish): ");
+                    io::stdout().flush()?;
+                    let mut line = String::new();
+                    io::stdin().read_line(&mut line)?;
+                    let trimmed = line.trim();
+                    if is_main_menu(trimmed) { return Ok(Err(true)); }
+                    if is_back(trimmed) || trimmed.is_empty() { break; }
+                    for id in crate::config::extract_script_ids_from_text(trimmed) {
+                        if trimmed.contains("script.google.com") {
+                            println!("  [INFO] Extracted Script ID -> {id}");
+                        }
+                        if !replaced.contains(&id) {
+                            replaced.push(id);
+                            idx += 1;
+                        }
+                    }
+                }
+                if !replaced.is_empty() {
+                    current = replaced;
+                }
+            }
+            "3" => {
+                if current.is_empty() { continue; }
+                print!("  Enter item number to remove [1-{}]: ", current.len());
+                io::stdout().flush()?;
+                let mut line = String::new();
+                io::stdin().read_line(&mut line)?;
+                if let Ok(n) = line.trim().parse::<usize>() {
+                    if n >= 1 && n <= current.len() {
+                        current.remove(n - 1);
+                    }
+                }
+            }
+            "4" => {
+                current.clear();
+            }
+            _ => {
+                let extracted = crate::config::extract_script_ids_from_text(c);
+                if extracted.is_empty() {
+                    println!("  [WARN] Invalid choice.");
+                } else {
+                    for id in extracted {
+                        if !current.contains(&id) {
+                            current.push(id);
+                        }
+                    }
+                }
             }
         }
-        idx += 1;
     }
-    Ok(Ok(collected))
 }
 
 
@@ -943,8 +1229,9 @@ async fn menu_configure_active_engine(
         };
 
         println!();
-        println!("--- Configure {} Settings (Option Menu) ---", backend.as_str());
-        println!("(Select a field number to edit, '0' or 'back' to return, '00' for Main Menu)");
+        println!("  --- Configure {} Settings ---", backend.as_str());
+        println!("  (Enter field num to edit, 0/back = return,");
+        println!("   00 = Main Menu)");
 
         match backend {
             RelayBackend::Cloudflare | RelayBackend::Render | RelayBackend::Custom => {
@@ -989,15 +1276,40 @@ async fn menu_configure_active_engine(
                 println!("  [1] Endpoint URLs              : {urls_len} URL(s)");
                 println!("  [2] Transport Mode             : {tr_str}");
                 println!("  [3] WebSocket Multiplexing     : {mux_lbl}");
-                println!("  [4] Auth Key                   : {}", mask_secret(&auth_k));
-                println!("  [5] Custom SNI                 : {}", if sni_val.is_empty() { "(auto)" } else { &sni_val });
-                println!("  [6] Use Scanner Clean IPs      : {} (Provider: {})", on_off(cip_en), provider.as_str());
-                println!("  [7] Clean IPs (Manual)         : {manual_len} IP(s)");
-                let mut next_num = 8usize;
+                let mut next_num = 4usize;
+                let mux_cap_num = if mux_lbl == "ON" {
+                    let n = next_num;
+                    println!("  [{n}] Mux Streams / Tunnel       : {}", config.mux_max_streams_label());
+                    next_num += 1;
+                    Some(n)
+                } else {
+                    None
+                };
+                let auth_num = next_num;
+                println!("  [{auth_num}] Auth Key                   : {}", mask_secret(&auth_k));
+                next_num += 1;
+                let sni_num = next_num;
+                println!("  [{sni_num}] Custom SNI                 : {}", if sni_val.is_empty() { "(auto)" } else { &sni_val });
+                next_num += 1;
+                let cip_num = next_num;
+                println!("  [{cip_num}] Use Scanner Clean IPs      : {}", on_off(cip_en));
+                next_num += 1;
+                let provider_num = if cip_en {
+                    let p_num = next_num;
+                    println!("  [{p_num}] Clean IP Provider          : {}", provider.as_str());
+                    next_num += 1;
+                    Some(p_num)
+                } else {
+                    None
+                };
+                let manual_num = next_num;
+                println!("  [{manual_num}] Clean IPs (Manual)         : {manual_len} IP(s)");
+                next_num += 1;
+                let group_start = next_num;
                 for (t, idx_list) in &groups {
                     println!(
-                        "  [{next_num}] {:<26} : {} IP(s) ({} URL(s)) [view]",
-                        format!("{} Scanned Clean IPs", t.display_name()),
+                        "  [{next_num}] {:<26} : {} IP(s), {} URL(s) [view]",
+                        format!("{} Scanned Clean IPs", provider_short_name(*t)),
                         config.scanned_pool(*t).len(),
                         idx_list.len()
                     );
@@ -1071,62 +1383,68 @@ async fn menu_configure_active_engine(
                             }
                         }
                     }
-                    "4" => {
-                        if let Nav::Val(k) = prompt_nav("Auth Key", &auth_k)? {
-                            match backend {
-                                RelayBackend::Cloudflare => config.cf_auth_key = k,
-                                RelayBackend::Render => config.render_auth_key = k,
-                                _ => {
-                                    let active = config.active_custom_relay.clone();
-                                    if let Some(cr) = config.custom_relays.iter_mut().find(|c| c.name == active) {
-                                        cr.auth_key = k;
-                                    }
-                                }
-                            }
-                        } else { continue; }
-                    }
-                    "5" => {
-                        if let Nav::Val(s) = prompt_nav("Custom SNI (empty = URL host)", &sni_val)? {
-                            match backend {
-                                RelayBackend::Cloudflare => config.cf_sni = s,
-                                RelayBackend::Render => config.render_sni = s,
-                                _ => {
-                                    let active = config.active_custom_relay.clone();
-                                    if let Some(cr) = config.custom_relays.iter_mut().find(|c| c.name == active) {
-                                        cr.sni = s;
-                                    }
-                                }
-                            }
-                        } else { continue; }
-                    }
-                    "6" => {
-                        if prompt_scanner_clean_ip_menu(config, backend).await? {
-                            return Ok(true);
-                        }
-                    }
-                    "7" => {
-                        let cur = match backend {
-                            RelayBackend::Cloudflare => config.cf_clean_ips.join(", "),
-                            RelayBackend::Render => config.render_clean_ips.join(", "),
-                            _ => config.active_custom().map(|c| c.clean_ips.join(", ")).unwrap_or_default(),
-                        };
-                        if let Nav::Val(ips) = prompt_nav("Clean IPs (Manual, comma-separated)", &cur)? {
-                            let parsed = split_csv(&ips);
-                            match backend {
-                                RelayBackend::Cloudflare => config.cf_clean_ips = parsed,
-                                RelayBackend::Render => config.render_clean_ips = parsed,
-                                _ => {
-                                    let active = config.active_custom_relay.clone();
-                                    if let Some(cr) = config.custom_relays.iter_mut().find(|c| c.name == active) {
-                                        cr.clean_ips = parsed;
-                                    }
-                                }
-                            }
-                        } else { continue; }
-                    }
                     _ => {
                         if let Ok(num) = ans.parse::<usize>() {
-                            if num == frag_num {
+                            if Some(num) == mux_cap_num {
+                                if prompt_mux_max_streams(config)? {
+                                    return Ok(true);
+                                }
+                            } else if num == auth_num {
+                                if let Nav::Val(k) = prompt_auth_key("Auth Key", &auth_k)? {
+                                    match backend {
+                                        RelayBackend::Cloudflare => config.cf_auth_key = k,
+                                        RelayBackend::Render => config.render_auth_key = k,
+                                        _ => {
+                                            let active = config.active_custom_relay.clone();
+                                            if let Some(cr) = config.custom_relays.iter_mut().find(|c| c.name == active) {
+                                                cr.auth_key = k;
+                                            }
+                                        }
+                                    }
+                                } else { continue; }
+                            } else if num == sni_num {
+                                if let Nav::Val(s) = prompt_nav("Custom SNI (empty = URL host)", &sni_val)? {
+                                    match backend {
+                                        RelayBackend::Cloudflare => config.cf_sni = s,
+                                        RelayBackend::Render => config.render_sni = s,
+                                        _ => {
+                                            let active = config.active_custom_relay.clone();
+                                            if let Some(cr) = config.custom_relays.iter_mut().find(|c| c.name == active) {
+                                                cr.sni = s;
+                                            }
+                                        }
+                                    }
+                                } else { continue; }
+                            } else if num == cip_num {
+                                let next = !cip_en;
+                                config.set_backend_clean_ip_enabled(backend, next);
+                                if next && config.scanner_provider_for(backend) == ScannerProvider::Auto {
+                                    refresh_engine_url_providers(config, backend, true).await;
+                                }
+                            } else if Some(num) == provider_num {
+                                if prompt_clean_ip_provider_menu(config, backend).await? {
+                                    return Ok(true);
+                                }
+                            } else if num == manual_num {
+                                let cur = match backend {
+                                    RelayBackend::Cloudflare => config.cf_clean_ips.clone(),
+                                    RelayBackend::Render => config.render_clean_ips.clone(),
+                                    _ => config.active_custom().map(|c| c.clean_ips.clone()).unwrap_or_default(),
+                                };
+                                match prompt_multi_clean_ips(&cur)? {
+                                    Ok(parsed) => match backend {
+                                        RelayBackend::Cloudflare => config.cf_clean_ips = parsed,
+                                        RelayBackend::Render => config.render_clean_ips = parsed,
+                                        _ => {
+                                            let active = config.active_custom_relay.clone();
+                                            if let Some(cr) = config.custom_relays.iter_mut().find(|c| c.name == active) {
+                                                cr.clean_ips = parsed;
+                                            }
+                                        }
+                                    },
+                                    Err(to_main) => if to_main { return Ok(true); } else { continue; },
+                                }
+                            } else if num == frag_num {
                                 let cur_f = match backend {
                                     RelayBackend::Cloudflare => config.cf_fragment,
                                     RelayBackend::Render => config.render_fragment,
@@ -1145,8 +1463,8 @@ async fn menu_configure_active_engine(
                                     },
                                     Err(to_main) => if to_main { return Ok(true); } else { continue; },
                                 }
-                            } else if num >= 8 && num < 8 + groups.len() {
-                                let (t, idx_list) = &groups[num - 8];
+                            } else if num >= group_start && num < group_start + groups.len() {
+                                let (t, idx_list) = &groups[num - group_start];
                                 view_provider_scanned_ips(config, *t, idx_list);
                                 continue;
                             } else {
@@ -1164,13 +1482,24 @@ async fn menu_configure_active_engine(
                 let ids = config.parsed_script_ids();
                 println!("  [1] Script IDs / Web App URLs  : {} configured", ids.len());
                 println!("  [2] Google Auth Key            : {}", mask_secret(&config.google_auth_key));
-                println!("  [3] Use Scanner Clean IPs      : {} (Provider: {})", on_off(cip_en), provider.as_str());
-                println!("  [4] Clean IPs (Manual)         : {} IP(s)", config.clean_ips.len());
-                let mut next_num = 5usize;
+                println!("  [3] Use Scanner Clean IPs      : {}", on_off(cip_en));
+                let mut next_num = 4usize;
+                let provider_num = if cip_en {
+                    let p_num = next_num;
+                    println!("  [{p_num}] Clean IP Provider          : {}", provider.as_str());
+                    next_num += 1;
+                    Some(p_num)
+                } else {
+                    None
+                };
+                let manual_num = next_num;
+                println!("  [{manual_num}] Clean IPs (Manual)         : {} IP(s)", config.clean_ips.len());
+                next_num += 1;
+                let group_start = next_num;
                 for (t, idx_list) in &groups {
                     println!(
-                        "  [{next_num}] {:<26} : {} IP(s) ({} URL(s)) [view]",
-                        format!("{} Scanned Clean IPs", t.display_name()),
+                        "  [{next_num}] {:<26} : {} IP(s), {} URL(s) [view]",
+                        format!("{} Scanned Clean IPs", provider_short_name(*t)),
                         config.scanned_pool(*t).len(),
                         idx_list.len()
                     );
@@ -1195,29 +1524,35 @@ async fn menu_configure_active_engine(
                         }
                     }
                     "2" => {
-                        if let Nav::Val(k) = prompt_nav("Google Apps Script Auth Key", &config.google_auth_key)? {
+                        if let Nav::Val(k) = prompt_auth_key("Google Apps Script Auth Key", &config.google_auth_key)? {
                             config.google_auth_key = k;
                         } else { continue; }
                     }
                     "3" => {
-                        if prompt_scanner_clean_ip_menu(config, RelayBackend::Google).await? {
-                            return Ok(true);
+                        let next = !cip_en;
+                        config.set_backend_clean_ip_enabled(RelayBackend::Google, next);
+                        if next && config.scanner_provider_for(RelayBackend::Google) == ScannerProvider::Auto {
+                            refresh_engine_url_providers(config, RelayBackend::Google, true).await;
                         }
-                    }
-                    "4" => {
-                        if let Nav::Val(ips) = prompt_nav("Clean IPs (Manual, comma-separated)", &config.clean_ips.join(", "))? {
-                            config.clean_ips = split_csv(&ips);
-                        } else { continue; }
                     }
                     _ => {
                         if let Ok(num) = ans.parse::<usize>() {
-                            if num == sni_num {
+                            if Some(num) == provider_num {
+                                if prompt_clean_ip_provider_menu(config, RelayBackend::Google).await? {
+                                    return Ok(true);
+                                }
+                            } else if num == manual_num {
+                                match prompt_multi_clean_ips(&config.clean_ips)? {
+                                    Ok(parsed) => config.clean_ips = parsed,
+                                    Err(to_main) => if to_main { return Ok(true); } else { continue; },
+                                }
+                            } else if num == sni_num {
                                 if let Nav::Val(snis) = prompt_nav("SNI Pool (comma-separated)", &config.sni_pool.join(", "))? {
                                     let parsed = split_csv(&snis);
                                     if !parsed.is_empty() { config.sni_pool = parsed; }
                                 } else { continue; }
-                            } else if num >= 5 && num < 5 + groups.len() {
-                                let (t, idx_list) = &groups[num - 5];
+                            } else if num >= group_start && num < group_start + groups.len() {
+                                let (t, idx_list) = &groups[num - group_start];
                                 view_provider_scanned_ips(config, *t, idx_list);
                                 continue;
                             } else {
@@ -1240,13 +1575,24 @@ async fn menu_configure_active_engine(
                 println!("  [1] Endpoint URLs              : {urls_len} URL(s)");
                 println!("  [2] Auth Key                   : {}", mask_secret(&auth_k));
                 println!("  [3] Custom SNI                 : {}", if sni_val.is_empty() { "(auto)" } else { &sni_val });
-                println!("  [4] Use Scanner Clean IPs      : {} (Provider: {})", on_off(cip_en), provider.as_str());
-                println!("  [5] Clean IPs (Manual)         : {manual_len} IP(s)");
-                let mut next_num = 6usize;
+                println!("  [4] Use Scanner Clean IPs      : {}", on_off(cip_en));
+                let mut next_num = 5usize;
+                let provider_num = if cip_en {
+                    let p_num = next_num;
+                    println!("  [{p_num}] Clean IP Provider          : {}", provider.as_str());
+                    next_num += 1;
+                    Some(p_num)
+                } else {
+                    None
+                };
+                let manual_num = next_num;
+                println!("  [{manual_num}] Clean IPs (Manual)         : {manual_len} IP(s)");
+                next_num += 1;
+                let group_start = next_num;
                 for (t, idx_list) in &groups {
                     println!(
-                        "  [{next_num}] {:<26} : {} IP(s) ({} URL(s)) [view]",
-                        format!("{} Scanned Clean IPs", t.display_name()),
+                        "  [{next_num}] {:<26} : {} IP(s), {} URL(s) [view]",
+                        format!("{} Scanned Clean IPs", provider_short_name(*t)),
                         config.scanned_pool(*t).len(),
                         idx_list.len()
                     );
@@ -1276,7 +1622,7 @@ async fn menu_configure_active_engine(
                         }
                     }
                     "2" => {
-                        if let Nav::Val(k) = prompt_nav("Auth Key", &auth_k)? {
+                        if let Nav::Val(k) = prompt_auth_key("Auth Key", &auth_k)? {
                             match backend {
                                 RelayBackend::Vercel => config.vercel_auth_key = k,
                                 RelayBackend::Netlify => config.netlify_auth_key = k,
@@ -1294,28 +1640,33 @@ async fn menu_configure_active_engine(
                         } else { continue; }
                     }
                     "4" => {
-                        if prompt_scanner_clean_ip_menu(config, backend).await? {
-                            return Ok(true);
+                        let next = !cip_en;
+                        config.set_backend_clean_ip_enabled(backend, next);
+                        if next && config.scanner_provider_for(backend) == ScannerProvider::Auto {
+                            refresh_engine_url_providers(config, backend, true).await;
                         }
-                    }
-                    "5" => {
-                        let cur = match backend {
-                            RelayBackend::Vercel => config.vercel_clean_ips.join(", "),
-                            RelayBackend::Netlify => config.netlify_clean_ips.join(", "),
-                            _ => config.supabase_clean_ips.join(", "),
-                        };
-                        if let Nav::Val(ips) = prompt_nav("Clean IPs (Manual, comma-separated)", &cur)? {
-                            let parsed = split_csv(&ips);
-                            match backend {
-                                RelayBackend::Vercel => config.vercel_clean_ips = parsed,
-                                RelayBackend::Netlify => config.netlify_clean_ips = parsed,
-                                _ => config.supabase_clean_ips = parsed,
-                            }
-                        } else { continue; }
                     }
                     _ => {
                         if let Ok(num) = ans.parse::<usize>() {
-                            if num == frag_num {
+                            if Some(num) == provider_num {
+                                if prompt_clean_ip_provider_menu(config, backend).await? {
+                                    return Ok(true);
+                                }
+                            } else if num == manual_num {
+                                let cur = match backend {
+                                    RelayBackend::Vercel => config.vercel_clean_ips.clone(),
+                                    RelayBackend::Netlify => config.netlify_clean_ips.clone(),
+                                    _ => config.supabase_clean_ips.clone(),
+                                };
+                                match prompt_multi_clean_ips(&cur)? {
+                                    Ok(parsed) => match backend {
+                                        RelayBackend::Vercel => config.vercel_clean_ips = parsed,
+                                        RelayBackend::Netlify => config.netlify_clean_ips = parsed,
+                                        _ => config.supabase_clean_ips = parsed,
+                                    },
+                                    Err(to_main) => if to_main { return Ok(true); } else { continue; },
+                                }
+                            } else if num == frag_num {
                                 let cur_frag = match backend {
                                     RelayBackend::Vercel => config.vercel_fragment,
                                     RelayBackend::Netlify => config.netlify_fragment,
@@ -1329,8 +1680,8 @@ async fn menu_configure_active_engine(
                                     },
                                     Err(to_main) => if to_main { return Ok(true); } else { continue; },
                                 }
-                            } else if num >= 6 && num < 6 + groups.len() {
-                                let (t, idx_list) = &groups[num - 6];
+                            } else if num >= group_start && num < group_start + groups.len() {
+                                let (t, idx_list) = &groups[num - group_start];
                                 view_provider_scanned_ips(config, *t, idx_list);
                                 continue;
                             } else {
@@ -1366,9 +1717,19 @@ fn menu_network_settings(
         println!("  [6] Request Timeout (sec) : {}", config.request_timeout_secs);
         println!("  [7] Follow Redirects      : {}", on_off(config.follow_redirects));
         println!("  [8] Clean IP Cache        : {}", on_off(config.clean_ip_cache));
+        println!("  [9] Saved Clean IP Count  : {}", config.clean_ip_count.max(1));
+        println!("  [10] Auto-Block Bad IPs   : {}", on_off(config.auto_block_bad_ips));
+        let mux_opt = if config.auto_block_bad_ips {
+            println!("  [11] Bad IP Fail Threshold: {}", config.bad_ip_fail_threshold.max(1));
+            12usize
+        } else {
+            11usize
+        };
+        println!("  [{mux_opt}] Mux Streams / Tunnel : {}", config.mux_max_streams_label());
         println!("  [0] Back to Main Menu");
 
-        let ans = prompt_line("Select option [0-8]: ")?;
+        let max_opt = mux_opt;
+        let ans = prompt_line(&format!("Select option [0-{max_opt}]: "))?;
         if is_main_menu(&ans) { return Ok(true); }
         if is_back(&ans) { return Ok(false); }
 
@@ -1407,18 +1768,28 @@ fn menu_network_settings(
                 }
             }
             "5" => {
-                println!("  Levels: error, warn, info (default), debug, trace");
-                match prompt_nav("Log Level", &config.log_level)? {
-                    Nav::Val(v) => {
-                        if LogLevel::from_str(&v).is_ok() {
-                            config.log_level = v.trim().to_lowercase();
-                        } else {
-                            println!("[WARN] Unknown log level '{v}'.");
-                            continue;
-                        }
+                println!();
+                println!("  --- Log Level ---");
+                println!("  Current: {}", config.log_level);
+                println!("  [1] error");
+                println!("  [2] warn");
+                println!("  [3] info (default)");
+                println!("  [4] debug");
+                println!("  [5] trace");
+                println!("  [0] Back");
+                let lv = prompt_line("Select [0-5]: ")?;
+                if is_main_menu(&lv) { return Ok(true); }
+                if is_back(&lv) { continue; }
+                match lv.as_str() {
+                    "1" => config.log_level = "error".to_string(),
+                    "2" => config.log_level = "warn".to_string(),
+                    "3" => config.log_level = "info".to_string(),
+                    "4" => config.log_level = "debug".to_string(),
+                    "5" => config.log_level = "trace".to_string(),
+                    _ => {
+                        println!("[WARN] Invalid choice.");
+                        continue;
                     }
-                    Nav::Back => continue,
-                    Nav::MainMenu => return Ok(true),
                 }
             }
             "6" => match prompt_nav("Request Timeout (sec)", &config.request_timeout_secs.to_string())? {
@@ -1442,13 +1813,130 @@ fn menu_network_settings(
                     if config.clean_ip_cache { "reuses saved IPs" } else { "auto-scans fresh IPs on start" }
                 );
             }
-            _ => {
-                println!("[WARN] Invalid choice.");
-                continue;
+            "9" => match prompt_nav("Saved Clean IP Count (1-30)", &config.clean_ip_count.max(1).to_string())? {
+                Nav::Val(v) => {
+                    if let Ok(n) = v.trim().parse::<usize>() {
+                        if (1..=30).contains(&n) {
+                            config.clean_ip_count = n;
+                        } else {
+                            println!("[WARN] Enter a number from 1 to 30.");
+                            continue;
+                        }
+                    } else {
+                        println!("[WARN] Invalid number.");
+                        continue;
+                    }
+                }
+                Nav::Back => continue,
+                Nav::MainMenu => return Ok(true),
+            },
+            "10" => {
+                config.auto_block_bad_ips = !config.auto_block_bad_ips;
+                println!(
+                    "[OK] Auto-Block Bad IPs -> {} (runtime only, saved config untouched).",
+                    on_off(config.auto_block_bad_ips)
+                );
+            }
+            "11" if config.auto_block_bad_ips => {
+                match prompt_nav(
+                    "Bad IP Fail Threshold (1-20)",
+                    &config.bad_ip_fail_threshold.max(1).to_string(),
+                )? {
+                    Nav::Val(v) => {
+                        if let Ok(n) = v.trim().parse::<u32>() {
+                            if (1..=20).contains(&n) {
+                                config.bad_ip_fail_threshold = n;
+                            } else {
+                                println!("[WARN] Enter a number from 1 to 20.");
+                                continue;
+                            }
+                        } else {
+                            println!("[WARN] Invalid number.");
+                            continue;
+                        }
+                    }
+                    Nav::Back => continue,
+                    Nav::MainMenu => return Ok(true),
+                }
+            }
+            other => {
+                if other.parse::<usize>().ok() == Some(mux_opt) {
+                    if prompt_mux_max_streams(config)? {
+                        return Ok(true);
+                    }
+                } else {
+                    println!("[WARN] Invalid choice.");
+                    continue;
+                }
             }
         }
         config.save(config_path)?;
         println!("[OK] Saved.");
+    }
+}
+
+fn prompt_mux_max_streams(config: &mut Config) -> Result<bool, io::Error> {
+    loop {
+        println!();
+        println!("  --- Mux Streams per Tunnel ---");
+        println!("  Current: {}", config.mux_max_streams_label());
+        println!("  [1] Auto (CF: 5, Render/VPS: 16)");
+        println!("  [2] 2 streams / tunnel");
+        println!("  [3] 3 streams / tunnel");
+        println!("  [4] 4 streams / tunnel");
+        println!("  [5] 5 streams / tunnel (CF max)");
+        println!("  [6] Custom Cap (6-128 for VPS)");
+        println!("  [0] Back");
+        let ans = prompt_line("Select [0-6]: ")?;
+        if is_main_menu(&ans) {
+            return Ok(true);
+        }
+        if is_back(&ans) {
+            return Ok(false);
+        }
+        match ans.as_str() {
+            "1" => {
+                config.mux_max_streams = 0;
+                return Ok(false);
+            }
+            "2" => {
+                config.mux_max_streams = 2;
+                return Ok(false);
+            }
+            "3" => {
+                config.mux_max_streams = 3;
+                return Ok(false);
+            }
+            "4" => {
+                config.mux_max_streams = 4;
+                return Ok(false);
+            }
+            "5" => {
+                config.mux_max_streams = 5;
+                return Ok(false);
+            }
+            "6" => {
+                let def = if config.mux_max_streams >= 6 {
+                    config.mux_max_streams.to_string()
+                } else {
+                    "16".to_string()
+                };
+                match prompt_nav("Custom Mux Cap (1-128)", &def)? {
+                    Nav::Val(v) => {
+                        if let Ok(n) = v.trim().parse::<usize>() {
+                            if (1..=128).contains(&n) {
+                                config.mux_max_streams = n;
+                                return Ok(false);
+                            }
+                        }
+                        println!("[WARN] Enter a number from 1 to 128.");
+                    }
+                    Nav::Back => continue,
+                    Nav::MainMenu => return Ok(true),
+                }
+            }
+            _ => println!("[WARN] Invalid choice."),
+        }
     }
 }
 
@@ -1458,7 +1946,7 @@ fn menu_reset_settings(
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     println!();
     println!("--- Reset Settings ---");
-    println!("  [1] Reset Network, Ports & Log Settings (Keep Relay URLs & Auth Keys)");
+    println!("  [1] Reset Network, Ports & Logs (Keep Relays & Keys)");
     println!("  [2] Factory Reset (Reset EVERYTHING to defaults)");
     println!("  [0] Cancel / Back");
 
@@ -1479,6 +1967,10 @@ fn menu_reset_settings(
                 config.request_timeout_secs = def.request_timeout_secs;
                 config.follow_redirects = def.follow_redirects;
                 config.clean_ip_cache = def.clean_ip_cache;
+                config.clean_ip_count = def.clean_ip_count;
+                config.auto_block_bad_ips = def.auto_block_bad_ips;
+                config.bad_ip_fail_threshold = def.bad_ip_fail_threshold;
+                config.mux_max_streams = def.mux_max_streams;
                 config.save(config_path)?;
                 println!("[OK] Network settings reset to defaults.");
             }
@@ -1501,10 +1993,10 @@ fn prompt_scan_mode() -> Result<Result<ScanMode, bool>, io::Error> {
     println!("  Scan Modes:");
     println!("    [1] blink    (100 IPs)");
     println!("    [2] quick    (200 IPs)");
-    println!("    [3] standard (500 IPs, default)");
-    println!("    [4] deep     (1000 IPs)");
-    println!("    [5] bathyal  (1500 IPs — Ctrl+S or 's' to stop & save)");
-    println!("    [6] abyssal  (+1500 continuous — Ctrl+S or 's' to stop & save)");
+    println!("    [3] standard (500 IPs — Ctrl+S/s: stop & save)");
+    println!("    [4] deep     (1000 IPs — Ctrl+S/s: stop & save)");
+    println!("    [5] bathyal  (1500 IPs — Ctrl+S/s: stop & save)");
+    println!("    [6] abyssal  (continuous — Ctrl+S/s: stop & save)");
     println!("    [0] Back / Cancel");
     match prompt_nav("Select scan mode [0-6]", "3")? {
         Nav::Val(v) => {
@@ -1525,9 +2017,9 @@ async fn menu_tools(
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     loop {
         println!();
-        println!("--- Tools (IP Scanner & HTTPS CA) ---");
-        println!("  [1] Scan Clean IPs & Save (Cloudflare, Google, Fastly, Vercel)");
-        println!("  [2] Check / Repair / Reinstall Local HTTPS Root CA ({CA_COMMON_NAME})");
+        println!("  --- Tools (IP Scanner & HTTPS CA) ---");
+        println!("  [1] Scan Clean IPs & Save (CF/Google/Fastly/Vercel)");
+        println!("  [2] Check / Repair / Reinstall HTTPS Root CA");
         println!("  [0] Back to Main Menu");
 
         let ans = prompt_line("Select tool [0-2]: ")?;
@@ -1576,13 +2068,14 @@ async fn menu_tools(
                     println!("[WARN] No clean {} IPs found. Try 'deep' or 'abyssal' mode.", target.display_name());
                 } else {
                     println!();
-                    for (i, r) in results.iter().take(5).enumerate() {
+                    let save_limit = config.clean_ip_count.max(1);
+                    for (i, r) in results.iter().take(save_limit).enumerate() {
                         println!("  #{} {:<15} | Colo: {:<4} | Avg: {}ms | Jitter: {}ms", i + 1, r.ip, r.colo, r.total_ms, r.jitter_ms);
                     }
                     let top: Vec<String> = if mode == ScanMode::Abyssal {
                         results.iter().map(|r| r.ip.clone()).collect()
                     } else {
-                        results.iter().take(5).map(|r| r.ip.clone()).collect()
+                        results.iter().take(save_limit).map(|r| r.ip.clone()).collect()
                     };
                     config.set_scanned_pool(target, top.clone());
                     config.save(config_path)?;
@@ -1593,23 +2086,43 @@ async fn menu_tools(
             "2" => {
                 let ca = CertAuthority::load_or_create(&config.ca_dir)?;
                 println!("  CA Path: {}", ca.crt_path().display());
-                if ca.is_trusted_by_os() {
-                    println!("[OK] Exact Root CA thumbprint is trusted in OS store.");
-                    match prompt_nav("Force clean reinstall anyway? [y/n]", "n")? {
-                        Nav::Val(f) if matches!(f.to_lowercase().as_str(), "y" | "yes") => {
-                            if ca.install_to_os_store()? {
-                                println!("[OK] Root CA reinstalled cleanly.");
+                #[cfg(target_os = "android")]
+                {
+                    match ca.try_export_android_ca() {
+                        Ok(dest) => ca.print_android_ca_guide(Some(&dest), None),
+                        Err(err) => {
+                            ca.print_android_ca_guide(None, Some(&err.to_string()));
+                            let ans = prompt_line("  Run 'termux-setup-storage' now to grant access? [y/N]: ")?;
+                            if matches!(ans.to_lowercase().as_str(), "y" | "yes") {
+                                let _ = std::process::Command::new("termux-setup-storage").status();
+                                match ca.try_export_android_ca() {
+                                    Ok(dest) => println!("  [OK] Copied to: {}", dest.display()),
+                                    Err(e2) => println!("  [WARN] Still could not copy: {e2}"),
+                                }
                             }
                         }
-                        Nav::MainMenu => return Ok(true),
-                        _ => {}
                     }
-                } else {
-                    println!("[INFO] Root CA is missing or has a mismatched thumbprint. Installing...");
-                    if ca.install_to_os_store()? {
-                        println!("[OK] Local CA installed successfully. Restart your browser if it was open.");
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    if ca.is_trusted_by_os() {
+                        println!("  [OK] Exact Root CA thumbprint is trusted in OS store.");
+                        match prompt_nav("Force clean reinstall anyway? [y/n]", "n")? {
+                            Nav::Val(f) if matches!(f.to_lowercase().as_str(), "y" | "yes") => {
+                                if ca.install_to_os_store()? {
+                                    println!("  [OK] Root CA reinstalled cleanly.");
+                                }
+                            }
+                            Nav::MainMenu => return Ok(true),
+                            _ => {}
+                        }
                     } else {
-                        println!("[WARN] CA installation was declined or failed.");
+                        println!("  [INFO] Root CA not trusted yet. Installing...");
+                        if ca.install_to_os_store()? {
+                            println!("  [OK] Local CA installed. Restart your browser.");
+                        } else {
+                            println!("  [WARN] CA installation was declined or failed.");
+                        }
                     }
                 }
                 pause();
@@ -1621,56 +2134,59 @@ async fn menu_tools(
 
 fn menu_help() {
     println!();
-    println!("==========================================================================");
-    println!(" frontmux-relay v{APP_VERSION} — Complete Architecture & Deployment Guide");
-    println!("==========================================================================");
-    println!(" 1. QUICK PROXY SETUP (Windows / Linux / macOS / OpenWrt / Android):");
-    println!("    * Single mixed port 127.0.0.1:8085 auto-detects HTTP, HTTPS & SOCKS5.");
-    println!("    * Use [2] Select Active Engine (11 relays ordered by popularity),");
-    println!("      then [4] Configure Active Engine Settings (option-based editor).");
+    println!("  ==============================================");
+    println!("   frontmux-relay v{APP_VERSION} - Setup Guide");
+    println!("  ==============================================");
+    println!("  1. QUICK PROXY SETUP:");
+    println!("     * Mixed port 127.0.0.1:8085 auto-detects");
+    println!("       HTTP, HTTPS, and SOCKS5 on one port.");
+    println!("     * Pick an engine in [2], then set URLs");
+    println!("       and AUTH_KEY in [4] (or [3] for VPS).");
     println!();
-    println!(" 2. ZERO-CA WEBSOCKET RELAYS (No Root CA Required):");
-    println!("    * Backends: Cloudflare Workers/Pages, Render, Personal VPS,");
-    println!("      Google Cloud Run, Fly.io, Deno Deploy.");
-    println!("    * Browser TLS passes end-to-end without MITM decryption.");
-    println!("    * WebSocket Multiplexing (Mux): keeps 1-2 persistent WS tunnels open");
-    println!("      (locked OFF automatically if Transport is switched to HTTP).");
+    println!("  2. ZERO-CA WEBSOCKET RELAYS (No CA Needed):");
+    println!("     * Cloudflare, Render, VPS, Cloud Run,");
+    println!("       Fly.io, and Deno Deploy.");
+    println!("     * End-to-end TLS with no MITM decryption.");
+    println!("     * WS Mux keeps persistent tunnels open.");
     println!();
-    println!(" 3. HTTP / BATCH RELAYS (Local Root CA Required Once):");
-    println!("    * Backends: Google Apps Script, Vercel, Netlify, Supabase, AWS Lambda.");
-    println!("    * Install '{CA_COMMON_NAME}' once via [6] Tools -> [2], then restart");
-    println!("      your browser so HTTPS requests can be batched inside encrypted JSON.");
+    println!("  3. HTTP / BATCH RELAYS (1 Root CA For All):");
+    println!("     * Google Apps Script, Vercel, Netlify,");
+    println!("       Supabase, and AWS Lambda.");
+    println!("     * Install '{CA_COMMON_NAME}' once");
+    println!("       via [6] -> [2], then restart browser.");
+    println!("     * Android VPN (NekoBox/v2rayNG): turn ON");
+    println!("       FakeDNS/Virtual DNS & bypass Termux.");
     println!();
-    println!(" 4. SHARED SCANNER CLEAN IPs & MANUAL CLEAN IPs:");
-    println!("    * Clean IPs (Manual): always available & active on every engine.");
-    println!("    * Use Scanner Clean IPs: shared pools for Cloudflare, Google, Fastly,");
-    println!("      and Vercel. Turning it ON/OFF never deletes your scanned IPs.");
-    println!("    * Auto Provider Mode (Recommended): detects each URL's CDN automatically");
-    println!("      whenever URLs are added or edited (e.g., URL #1 CF + URL #2 Vercel).");
-    println!("    * Scan Modes: Blink(100) -> Quick(200) -> Standard(500) -> Deep(1000)");
-    println!("      -> Bathyal(1500, Ctrl+S) -> Abyssal(+1500 continuous, Ctrl+S).");
+    println!("  4. CLEAN IPs & SCANNER:");
+    println!("     * Manual Clean IPs always stay active.");
+    println!("     * Scanner pools (CF/Google/Fastly/Vercel)");
+    println!("       auto-match each URL's CDN provider.");
+    println!("     * Modes: Blink(100) -> Quick(200) ->");
+    println!("       Standard(500) -> Deep(1000) ->");
+    println!("       Bathyal(1500) -> Abyssal (Ctrl+S).");
     println!();
-    println!(" 5. BYPASSING ISP FILTERING & DNS POISONING:");
-    println!("    * Attach a Custom Domain to your Worker/Pages/Vercel/Render project.");
-    println!("    * Enable TLS Fragmentation ONLY if your domain is SNI-throttled.");
-    println!("    * Switch Log Level in [5] to 'info' (default), 'debug', or 'trace' for diagnostics.");
+    println!("  5. BYPASSING ISP FILTERING:");
+    println!("     * Attach a custom domain to your relay.");
+    println!("     * Turn ON TLS Fragmentation if throttled.");
+    println!("     * Use Log Level 'debug'/'trace' in [5].");
     println!();
-    println!(" Relay Templates : {RELAYS_URL}");
-    println!(" Repository      : {REPO_URL}");
-    println!("==========================================================================");
+    println!("  Repo   : github.com/onmux/frontmux-relay");
+    println!("  Relays : .../frontmux-relay/tree/main/relays");
+    println!("  ==============================================");
     pause();
 }
 
 fn menu_about() {
     println!();
-    println!("==================================================================");
-    println!(" About frontmux-relay v{APP_VERSION}");
-    println!("==================================================================");
-    println!(" Multi-Backend Domain Fronting, WebSocket Mux & TLS Fragmentation");
-    println!(" Local HTTP / HTTPS / SOCKS5 Proxy (127.0.0.1:8085)");
-    println!(" Repository : {REPO_URL}");
-    println!(" Relays     : {RELAYS_URL}");
-    println!("==================================================================");
+    println!("  ==============================================");
+    println!("   About frontmux-relay v{APP_VERSION}");
+    println!("  ==============================================");
+    println!("   Multi-Backend Fronting, WS Mux &");
+    println!("   TLS Fragmentation");
+    println!("   Local Proxy: 127.0.0.1:8085 (HTTP/SOCKS5)");
+    println!("   Repo   : github.com/onmux/frontmux-relay");
+    println!("   Relays : .../tree/main/relays");
+    println!("  ==============================================");
     pause();
 }
 

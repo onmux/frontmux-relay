@@ -93,6 +93,11 @@ pub async fn handle_socks5(
         return Err("Cloudflare WebSocket client is not initialized".into());
     }
 
+    if config.is_passthrough_host(&host) {
+        crate::log_debug!("[passthrough] {host}:{port} -> direct TCP");
+        return crate::tunnel_passthrough(stream, &host, port, config.passthrough_fragment).await;
+    }
+
     let relay = relay.ok_or("HTTP relay client is not initialized")?;
     let mut peek_buf = [0u8; 2];
     if stream.peek(&mut peek_buf).await? == 0 {

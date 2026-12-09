@@ -52,6 +52,7 @@ struct CliOptions {
     save_scan: bool,
     log_level: Option<String>,
     show_help: bool,
+    show_version: bool,
 }
 
 fn parse_cli() -> Result<CliOptions, Box<dyn std::error::Error + Send + Sync>> {
@@ -85,12 +86,14 @@ fn parse_cli() -> Result<CliOptions, Box<dyn std::error::Error + Send + Sync>> {
         save_scan: false,
         log_level: None,
         show_help: false,
+        show_version: false,
     };
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => opts.show_help = true,
+            "-V" | "--version" => opts.show_version = true,
             "--install-cert" => opts.install_cert = true,
             "--no-prompt" => opts.no_prompt = true,
             "--menu" => opts.open_menu = true,
@@ -191,38 +194,44 @@ fn parse_cli() -> Result<CliOptions, Box<dyn std::error::Error + Send + Sync>> {
 }
 
 fn print_help() {
-    println!("frontmux-relay - Multi-Backend Proxy (Google Apps Script, Cloudflare Workers/Pages, Vercel)");
     println!();
-    println!("USAGE:");
-    println!("  frontmux-relay [OPTIONS]");
+    println!("  frontmux-relay v{} - Multi-Backend Proxy", env!("CARGO_PKG_VERSION"));
+    println!("  ----------------------------------------------");
+    println!("  USAGE: frontmux-relay [OPTIONS]");
     println!();
-    println!("OPTIONS:");
-    println!("  -c, --config <FILE>      Path to config.json (default: config.json)");
-    println!("  -b, --backend <NAME>     Backend: google_apps_script | cloudflare | vercel | netlify | render | supabase | custom");
-    println!("      --cf-url <URL>       Cloudflare Pages/Worker URL (or Custom Domain)");
-    println!("      --cf-sni <HOST>      Optional custom TLS SNI for Cloudflare");
-    println!("      --vercel-url <URL>   Vercel Serverless Relay URL (e.g. https://app.vercel.app/api/relay)");
-    println!("      --vercel-sni <HOST>  Optional custom TLS SNI for Vercel");
-    println!("      --netlify-url <URL>  Netlify Edge Function URL");
-    println!("      --netlify-sni <HOST> Optional custom TLS SNI for Netlify");
-    println!("      --fragment           Enable TLS ClientHello fragmentation");
-    println!("  -m, --mode <MODE>        Proxy mode: mixed | http | socks5 | dual");
-    println!("      --host <IP>          Bind address (default: 127.0.0.1)");
-    println!("  -p, --port <PORT>        Main proxy port (default: 8085)");
-    println!("      --socks-port <PORT>  SOCKS5 port for 'socks5' or 'dual' mode (default: 8086)");
-    println!("      --script-id <IDS>    One or more script IDs (comma/slash/newline separated)");
-    println!("      --auth-key <KEY>     Override AUTH_KEY");
-    println!("      --menu               Open interactive console menu");
-    println!("      --no-prompt          Skip interactive menu & CA prompt (for UI/scripts)");
-    println!("      --install-cert       Install local CA into OS store and exit");
-    println!("      --scan-ip            Scan Google Clean IPs (4-stage stability verification)");
-    println!("      --scan-cf            Scan Cloudflare Clean IPs (uses CF SNI + Fragment)");
-    println!("      --scan-mode <MODE>   fast, normal (default), deep, or safe");
-    println!("      --scan-count <N>     Number of IPs to test (default: 200)");
-    println!("      --scan-concurrency   Parallel scan workers (default: 40)");
-    println!("      --save               Save top clean IPs into config.json");
-    println!("      --log-level <LVL>    Log verbosity: error | warn | info | debug | trace (default: info)");
-    println!("  -h, --help               Show this help message");
+    println!("  OPTIONS:");
+    println!("  -c, --config <FILE>   Config path (config.json)");
+    println!("  -b, --backend <NAME>  Active relay backend:");
+    println!("                        cloudflare|google|render|");
+    println!("                        vercel|netlify|supabase|custom");
+    println!("      --cf-url <URL>    Cloudflare Worker/Pages URL");
+    println!("      --cf-sni <HOST>   Custom TLS SNI for CF");
+    println!("      --vercel-url <U>  Vercel Relay URL");
+    println!("      --vercel-sni <H>  Custom TLS SNI for Vercel");
+    println!("      --netlify-url <U> Netlify Relay URL");
+    println!("      --netlify-sni <H> Custom TLS SNI for Netlify");
+    println!("      --fragment        Enable TLS Fragmentation");
+    println!("  -m, --mode <MODE>     mixed | http | socks5 | dual");
+    println!("      --host <IP>       Bind IP (default: 127.0.0.1)");
+    println!("  -p, --port <PORT>     Main port (default: 8085)");
+    println!("      --socks-port <P>  SOCKS5 port (default: 8086)");
+    println!("      --script-id <ID>  Apps Script ID / URL");
+    println!("      --auth-key <KEY>  Override AUTH_KEY");
+    println!("      --menu            Open interactive menu");
+    println!("      --no-prompt       Skip prompts & menu");
+    println!("      --install-cert    Install/export Root CA");
+    println!("      --scan-ip         Scan Google Clean IPs");
+    println!("      --scan-cf         Scan Cloudflare Clean IPs");
+    println!("      --scan-fastly     Scan Fastly Clean IPs");
+    println!("      --scan-vercel     Scan Vercel Clean IPs");
+    println!("      --scan-mode <M>   blink|quick|standard|deep|");
+    println!("                        bathyal|abyssal");
+    println!("      --scan-count <N>  Candidate IP count");
+    println!("      --scan-concurrency <N>  Parallel scan workers");
+    println!("      --save            Save scanned IPs to config");
+    println!("      --log-level <L>   error|warn|info|debug|trace");
+    println!("  -V, --version         Show version and exit");
+    println!("  -h, --help            Show this help message");
 }
 
 #[tokio::main]
@@ -233,6 +242,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let cli = parse_cli()?;
     if cli.show_help {
         print_help();
+        return Ok(());
+    }
+    if cli.show_version {
+        println!("frontmux-relay {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
 
@@ -277,7 +290,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         println!();
         println!("Top Verified Clean {} IPs:", target.display_name());
-        println!("-------------------------------------------------------------------------------");
+        println!("----------------------------------------------");
         for (idx, r) in results.iter().take(10).enumerate() {
             println!(
                 "  #{:<2} {:<15} | Colo: {:<4} | Avg: {:>4}ms | Jitter: {:>3}ms | HTTP {}",
@@ -289,12 +302,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 r.http_status
             );
         }
-        println!("-------------------------------------------------------------------------------");
+        println!("----------------------------------------------");
 
+        let save_limit = cfg.as_ref().map(|c| c.clean_ip_count).unwrap_or(5).max(1);
         let top_ips: Vec<String> = if cli.scan_mode == ScanMode::Abyssal {
             results.iter().map(|r| r.ip.clone()).collect()
         } else {
-            results.iter().take(5).map(|r| r.ip.clone()).collect()
+            results.iter().take(save_limit).map(|r| r.ip.clone()).collect()
         };
         if cli.save_scan && cfg.is_some() {
             Config::save_provider_scanned_ips(&cli.config_path, target, &top_ips)?;
@@ -397,6 +411,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     if needs_mitm_ca && !cli.no_prompt {
         ensure_ca_consent(&ca, &config.main_listen_addr());
+    }
+    if !cli.no_prompt
+        && (needs_mitm_ca || cfg!(target_os = "android"))
+        && matches!(config.proxy_mode, ProxyMode::Mixed | ProxyMode::Socks5 | ProxyMode::Dual)
+    {
+        print_vpn_fakedns_notice(needs_mitm_ca);
     }
 
     let (relay, cf_tunnel) = match config.relay_backend {
@@ -683,6 +703,64 @@ fn is_benign_disconnect(err: &(dyn std::error::Error + Send + Sync + 'static)) -
     msg.contains("close_notify") || msg.contains("tls handshake eof")
 }
 
+/// Forwards raw TCP directly to `host:port` without MITM, optionally fragmenting TLS ClientHello.
+pub async fn tunnel_passthrough(
+    mut client: TcpStream,
+    host: &str,
+    port: u16,
+    frag: config::TlsFragmentConfig,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let target = format!("{host}:{port}");
+    let mut upstream = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        TcpStream::connect(&target),
+    )
+    .await
+    .map_err(|_| format!("Passthrough timeout connecting to {target}"))?
+    .map_err(|e| format!("Passthrough TCP error on {target}: {e}"))?;
+    let _ = upstream.set_nodelay(true);
+
+    if frag.enabled {
+        let mut first = [0u8; 4096];
+        let n = client.read(&mut first).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        if first[0] == 0x16 {
+            fragment::write_fragmented(&mut upstream, &first[..n], frag).await?;
+        } else {
+            upstream.write_all(&first[..n]).await?;
+            upstream.flush().await?;
+        }
+    }
+
+    let _ = copy_bidirectional(&mut client, &mut upstream).await;
+    Ok(())
+}
+
+fn print_vpn_fakedns_notice(needs_mitm_ca: bool) {
+    println!();
+    println!("  ----------------------------------------------");
+    println!("  VPN / SOCKS5 Client Tips (Android & Desktop)");
+    println!("  ----------------------------------------------");
+    if needs_mitm_ca {
+        println!("  HTTP-only relays need hostnames, not raw IPs.");
+    }
+    println!("  1. FakeDNS (Virtual DNS / Fake IP / Remote DNS):");
+    println!("     Turn ON in NekoBox, v2rayNG, or Hiddify so");
+    println!("     domain names reach frontmux-relay cleanly.");
+    println!("  2. UDP Forwarding (UDP Relay / Forward UDP):");
+    println!("     Enable if available. If OFF, QUIC & raw UDP");
+    println!("     DNS drop while FakeDNS keeps TCP/DNS working.");
+    println!("  3. Bypass Termux: add Termux to VPN Bypass list");
+    println!("     so traffic does not loop back into itself.");
+    println!("  ----------------------------------------------");
+    print!("  Press Enter to continue...");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
+}
+
 fn ensure_ca_consent(ca: &CertAuthority, listen_addr: &str) {
     #[cfg(target_os = "android")]
     {
@@ -696,14 +774,27 @@ fn ensure_ca_consent(ca: &CertAuthority, listen_addr: &str) {
 
     #[cfg(not(target_os = "android"))]
     {
-        if ca.is_trusted_by_os() {
-            println!("[OK] Local HTTPS certificate ({CA_COMMON_NAME}) is already trusted.");
+        let already_installed = ca.is_trusted_by_os() || ca.is_exported_to_downloads();
+        if already_installed {
+            println!("[OK] Local HTTPS certificate ({CA_COMMON_NAME}) is already installed.");
+            print!("Do you want to reinstall this local certificate? [y/N]: ");
+            let _ = io::stdout().flush();
+
+            let mut answer = String::new();
+            let _ = io::stdin().read_line(&mut answer);
+            let trimmed = answer.trim().to_lowercase();
+            if trimmed == "y" || trimmed == "yes" {
+                match ca.install_to_os_store() {
+                    Ok(true) => println!("[OK] Local CA reinstalled cleanly."),
+                    _ => print_declined_notice(listen_addr),
+                }
+            }
             return;
         }
 
-        println!("============================================================");
+        println!("==============================================");
         println!(" HTTPS Certificate Setup (Local MITM Root CA)");
-        println!("============================================================");
+        println!("==============================================");
         println!("Why this is needed:");
         println!("  HTTP-only relays cannot tunnel raw encrypted TCP sockets.");
         println!("  To inspect HTTPS requests, this app creates a private Root CA");
@@ -843,6 +934,11 @@ async fn handle_http_client(
                 return cf.tunnel_raw_tcp(stream, &host, port).await;
             }
             return Err("Cloudflare WebSocket client is not initialized".into());
+        }
+
+        if config.is_passthrough_host(&host) {
+            crate::log_debug!("[passthrough] {host}:{port} -> direct TCP");
+            return tunnel_passthrough(stream, &host, port, config.passthrough_fragment).await;
         }
 
         let relay = relay.ok_or("HTTP relay client is not initialized")?;
@@ -1168,7 +1264,8 @@ async fn ensure_smart_clean_ips(config: &mut Config, config_path: &str) {
             )
             .await;
             if !results.is_empty() {
-                let top: Vec<String> = results.iter().take(5).map(|r| r.ip.clone()).collect();
+                let save_limit = config.clean_ip_count.max(1);
+                let top: Vec<String> = results.iter().take(save_limit).map(|r| r.ip.clone()).collect();
                 config.set_scanned_pool(target, top.clone());
                 changed = true;
                 println!("[OK] Auto-selected {} Clean {} IPs.", top.len(), target.display_name());
