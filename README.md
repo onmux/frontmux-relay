@@ -202,16 +202,12 @@ Server templates live in [`relays/`](https://github.com/onmux/frontmux-relay/tre
 - **Accessing Cloudflare-Hosted Sites (e.g., DeepSeek, v2nodes):** Cloudflare Workers' `connect()` API cannot open sockets to other Cloudflare-proxied IPs (`502` / `down: 0 B`). Use **Render (WebSocket)** or a **Personal VPS (`relays/vps`)** for those sites.
 - **Android / Termux:** Run `termux-wake-lock` before starting, enable **FakeDNS** in NekoBox/v2rayNG/Hiddify, and add Termux to the VPN **Bypass** list.
 
-## Scanner Architecture (Comparison with Masscan)
+## Clean IP Scanner Architecture
 
-High-speed Internet scanners such as [masscan](https://github.com/robertdavidgraham/masscan) achieve massive throughput by:
-1. **Asynchronous probing** (decoupling transmit and receive instead of blocking one IP at a time),
-2. **Randomized target ordering** (encrypting/shuffling the IP index across CIDR ranges so no single `/24` subnet is flooded), and
-3. **Custom user-mode TCP/IP** for raw SYN packet transmission.
-
-`frontmux-relay` applies the first two principles specifically for **censored CDN Clean IP discovery** while intentionally avoiding raw SYN packets:
-- **Async Concurrency & Randomized CIDR Sampling:** `sample_ips_from_cidrs` shuffles candidate IPs across all provider CIDR blocks and probes `48–60` targets concurrently via `tokio`.
-- **Full Data-Plane Verification (Beyond SYN):** A raw SYN-ACK only proves port `443` is open—under DPI or IP throttling, the TLS handshake or HTTP response still fails. `frontmux-relay` verifies **TCP -> TLS (with your real SNI & optional fragmentation) -> real HTTP `/cdn-cgi/trace` (`200` + `colo=`) -> 3-probe stability & jitter pass**, rejecting `403`/`429`/`5xx` edge errors before saving.
+The built-in Clean IP Scanner is designed specifically for discovering reliable CDN edge IPs under strict filtering:
+- **Async Concurrency & Randomized CIDR Sampling:** `sample_ips_from_cidrs` shuffles candidate IPs across all provider CIDR blocks (avoiding sequential `/24` subnet flooding) and probes `48–60` targets concurrently via `tokio`.
+- **Full Data-Plane Verification:** Rather than stopping at a port `443` TCP check, each candidate IP is verified end-to-end: **TCP -> TLS (with your real SNI & optional fragmentation) -> real HTTP `/cdn-cgi/trace` (`200` + `colo=`) -> 3-probe latency, stability & jitter pass**, rejecting `403`/`429`/`5xx` edge errors before saving.
+- **Instant Stop & Save:** Pressing `Ctrl+S`, `s`, or `q` during a scan immediately halts probing and saves the best Clean IPs found so far.
 
 ## Troubleshooting
 
