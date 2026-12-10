@@ -1,4 +1,5 @@
 # frontmux-relay
+<img width="450" height="373" alt="frontmux-relay-v1 1 0" src="https://github.com/user-attachments/assets/91f3f3ec-6f5e-4bf7-a9b2-2508fc6f971a" />
 
 `frontmux-relay` is a small (~2 MB), zero-OpenSSL local HTTP, HTTPS, and SOCKS5 proxy written in Rust (`tokio` + `rustls` / `ring`). It runs on your machine (`127.0.0.1:8085`), applies TLS ClientHello fragmentation and per-endpoint Clean IP overrides when needed, and forwards traffic through cloud or self-hosted relays that you control.
 
