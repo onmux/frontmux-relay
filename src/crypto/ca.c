@@ -64,10 +64,17 @@ static bool generate_root_ca(fm_ca_t *ca) {
     X509_gmtime_adj(X509_get_notBefore(x), -86400);
     X509_gmtime_adj(X509_get_notAfter(x), 3650L * 86400L);
 
-    X509_NAME *name = X509_get_subject_name(x);
+    X509_NAME *name = X509_NAME_new();
+    if (!name) {
+        X509_free(x);
+        EVP_PKEY_free(pkey);
+        return false;
+    }
     X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)FM_CA_COMMON_NAME, -1, -1, 0);
     X509_NAME_add_entry_by_txt(name, "O",  MBSTRING_ASC, (const unsigned char *)FM_CA_COMMON_NAME, -1, -1, 0);
+    X509_set_subject_name(x, name);
     X509_set_issuer_name(x, name);
+    X509_NAME_free(name);
     X509_set_pubkey(x, pkey);
 
     add_ext(x, x, NID_basic_constraints, "critical,CA:TRUE,pathlen:0");
@@ -301,8 +308,16 @@ SSL_CTX *fm_ca_create_leaf_ctx(fm_ca_t *ca, const char *hostname) {
     X509_gmtime_adj(X509_get_notBefore(leaf), -86400);
     X509_gmtime_adj(X509_get_notAfter(leaf), 365L * 86400L);
 
-    X509_NAME *subj = X509_get_subject_name(leaf);
+    X509_NAME *subj = X509_NAME_new();
+    if (!subj) {
+        X509_free(leaf);
+        EVP_PKEY_free(pkey);
+        fm_mutex_unlock(&ca->mu);
+        return NULL;
+    }
     X509_NAME_add_entry_by_txt(subj, "CN", MBSTRING_ASC, (const unsigned char *)hostname, -1, -1, 0);
+    X509_set_subject_name(leaf, subj);
+    X509_NAME_free(subj);
     X509_set_issuer_name(leaf, X509_get_subject_name(ca->ca_cert));
     X509_set_pubkey(leaf, pkey);
 

@@ -357,7 +357,7 @@ bool fm_tls_connect(fm_tls_conn_t *out, const char *dial_host, uint16_t port,
         SSL_set_tlsext_host_name(ssl, sni_host);
     }
     if (verify_peer && sni_host && sni_host[0]) {
-        SSL_set1_host(ssl, sni_host);
+        X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), sni_host, 0);
     }
 
     char sess_key[FM_MAX_HOST_LEN + 80];
