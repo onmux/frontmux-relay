@@ -75,14 +75,22 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc libssl-dev
 
-      - name: Install macOS dependencies
+      - name: Locate or install OpenSSL@3 (macOS)
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
         run: |
-          brew install openssl@3
-          echo "OSSL_PREFIX=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          set -euo pipefail
+          OSSL_PREFIX="$(brew --prefix openssl@3 2>/dev/null || true)"
+          if [ -z "${OSSL_PREFIX}" ] || [ ! -f "${OSSL_PREFIX}/lib/libssl.a" ]; then
+            brew install openssl@3
+            OSSL_PREFIX="$(brew --prefix openssl@3)"
+          else
+            echo "Using pre-installed openssl@3 at ${OSSL_PREFIX} (skipping slow source upgrade)"
+          fi
+          echo "OSSL_PREFIX=${OSSL_PREFIX}" >> "$GITHUB_ENV"
 
       - name: Setup MSYS2 (Windows)
         if: runner.os == 'Windows'
@@ -222,7 +230,10 @@ jobs:
                 -o ${STAGE}/frontmux-relay \
                 -static -s -Wl,--gc-sections \
                 -lssl -lcrypto -pthread
+              chmod +x ${STAGE}/frontmux-relay
+              chown -R $(id -u):$(id -g) ${STAGE} || true
             "
+          sudo chown -R "$(id -u):$(id -g)" "${STAGE}"
           cp LICENSE THIRD_PARTY_NOTICES.md "${STAGE}/"
           chmod +x "${STAGE}/frontmux-relay"
           ASSET="frontmux-relay-${{ matrix.target }}.tar.gz"
