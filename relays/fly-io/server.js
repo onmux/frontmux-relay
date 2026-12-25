@@ -96,18 +96,6 @@ server.on("upgrade", (req, socket, head) => {
     return;
   }
 
-  const targetHost = req.headers["x-target-host"] || url.searchParams.get("host");
-  const targetPort = parseInt(
-    req.headers["x-target-port"] || url.searchParams.get("port") || "443",
-    10
-  );
-
-  if (!targetHost || !isAllowedHost(targetHost) || !(targetPort >= 1 && targetPort <= 65535)) {
-    socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
-    socket.destroy();
-    return;
-  }
-
   const wsKey = req.headers["sec-websocket-key"];
   if (!wsKey) {
     socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
@@ -121,7 +109,19 @@ server.on("upgrade", (req, socket, head) => {
     return;
   }
 
-  const tcp = net.createConnection({ host: targetHost, port: targetPort });
+  const targetHost = req.headers["x-target-host"] || url.searchParams.get("host");
+  const targetPort = parseInt(
+    req.headers["x-target-port"] || url.searchParams.get("port") || "443",
+    10
+  );
+
+  if (!targetHost || !isAllowedHost(targetHost) || !(targetPort >= 1 && targetPort <= 65535)) {
+    socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+
+  const tcp = net.createConnection({ host: targetHost, port: targetPort, autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 500 });
   tcp.setNoDelay(true);
 
   let upgraded = false;
@@ -190,10 +190,11 @@ server.on("upgrade", (req, socket, head) => {
     }
   });
 
-  tcp.on("error", () => {
+  tcp.on("error", (err) => {
     if (!upgraded) {
+      const code = String((err && (err.code || err.message)) || "connect_error").replace(/[\r\n]/g, " ").slice(0, 96);
       try {
-        socket.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+        socket.write(`HTTP/1.1 502 Bad Gateway\r\nX-Relay-Error: ${code}\r\nConnection: close\r\n\r\n`);
       } catch {}
     }
     socket.destroy();
@@ -401,6 +402,12 @@ function handleNodeMux(socket, head, wsKey) {
 
   const streams = new Map();
   let wsBuffer = head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+  const pingTimer = setInterval(() => {
+    if (!socket.destroyed) {
+      try { socket.write(encodeWsFrame(0x9, Buffer.from("fm"))); } catch {}
+    }
+  }, 25000);
+  if (pingTimer.unref) pingTimer.unref();
 
   const closeStream = (sid) => {
     const st = streams.get(sid);
@@ -439,7 +446,7 @@ function handleNodeMux(socket, head, wsKey) {
             sendMuxWsFrame(socket, 0x04, sid, Buffer.from("blocked host"));
             continue;
           }
-          const tcp = net.createConnection({ host, port });
+          const tcp = net.createConnection({ host, port, autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 500 });
           tcp.setNoDelay(true);
           const st = { tcp, connected: false, queue: [] };
           streams.set(sid, st);
@@ -462,10 +469,12 @@ function handleNodeMux(socket, head, wsKey) {
             }
           });
           tcp.on("end", () => {
+            if (!streams.has(sid)) return;
             closeStream(sid);
             sendMuxWsFrame(socket, 0x04, sid, Buffer.from("EOF"));
           });
           tcp.on("error", (err) => {
+            if (!streams.has(sid)) return;
             closeStream(sid);
             sendMuxWsFrame(socket, 0x04, sid, Buffer.from(String(err).slice(0, 120)));
           });
@@ -494,6 +503,7 @@ function handleNodeMux(socket, head, wsKey) {
     processMux();
   });
   const cleanup = () => {
+    clearInterval(pingTimer);
     for (const sid of Array.from(streams.keys())) closeStream(sid);
   };
   socket.on("close", cleanup);

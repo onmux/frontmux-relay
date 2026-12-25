@@ -311,7 +311,12 @@ function handleMuxWebSocket(ctx) {
               const queued = st.queue;
               st.queue = [];
               for (const chunk of queued) {
-                st.writeChain = st.writeChain.then(() => st.writer.write(chunk));
+                st.writeChain = st.writeChain
+                  .then(() => st.writer.write(chunk))
+                  .catch(() => {
+                    closeMuxStream(streams, streamId);
+                    sendMuxClose(serverWs, streamId, "queued write error");
+                  });
               }
             }
 
@@ -348,7 +353,7 @@ function handleMuxWebSocket(ctx) {
       } else if (frameType === MUX_PING) {
         sendMuxFrame(serverWs, MUX_PONG, streamId);
       }
-    });
+    }).catch(() => {});
   });
 
   const cleanupAll = () => {

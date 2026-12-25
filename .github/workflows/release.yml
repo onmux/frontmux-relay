@@ -1,197 +1,367 @@
-name: Release Build
+name: Release
 
 on:
   push:
     tags:
-      - "v*"
+      - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v2.0.0)'
+        required: true
+        default: 'v2.0.0'
 
 permissions:
   contents: write
 
+env:
+  OPENSSL_VER: '3.3.2'
+  SRCS: >-
+    src/core/base.c
+    src/core/config.c
+    src/core/menu.c
+    src/net/socket.c
+    src/net/scanner.c
+    src/crypto/ca.c
+    src/tunnel/ws_relay.c
+    src/tunnel/http_relay.c
+    src/proxy/proxy.c
+    src/app/main.c
+    third_party/cjson/cJSON.c
+
 jobs:
-  build-core:
-    name: Build ${{ matrix.asset_name }}
+  # ── 1. Windows (x86_64, x86, ARM64) ─────────────────────────────────────────
+  build-windows:
+    name: Windows (${{ matrix.arch }})
+    runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            asset_name: frontmux-relay-linux-x86_64.tar.gz
-            archive: tar
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-            asset_name: frontmux-relay-linux-arm64.tar.gz
-            archive: tar
-            linker: aarch64-linux-gnu-gcc
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            asset_name: frontmux-relay-linux-x86_64-musl.tar.gz
-            archive: tar
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-musl
-            asset_name: frontmux-relay-linux-arm64-musl.tar.gz
-            archive: tar
-            linker: aarch64-linux-gnu-gcc
-          - os: ubuntu-latest
-            target: armv7-unknown-linux-musleabihf
-            asset_name: frontmux-relay-linux-armv7-musl.tar.gz
-            archive: tar
-            linker: arm-linux-gnueabihf-gcc
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            asset_name: frontmux-relay-windows-x86_64.zip
-            archive: zip
-          - os: windows-latest
-            target: i686-pc-windows-msvc
-            asset_name: frontmux-relay-windows-x86.zip
-            archive: zip
-          - os: windows-latest
-            target: aarch64-pc-windows-msvc
-            asset_name: frontmux-relay-windows-arm64.zip
-            archive: zip
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset_name: frontmux-relay-macos-x86_64.tar.gz
-            archive: tar
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset_name: frontmux-relay-macos-arm64.tar.gz
-            archive: tar
-
-    runs-on: ${{ matrix.os }}
+          - arch: x86_64
+            msystem: MINGW64
+            packages: mingw-w64-x86_64-gcc mingw-w64-x86_64-openssl
+            cc: gcc
+            extra_ldflags: '-s -Wl,--gc-sections'
+          - arch: x86
+            msystem: MINGW32
+            packages: mingw-w64-i686-gcc mingw-w64-i686-openssl
+            cc: gcc
+            extra_ldflags: '-s -Wl,--gc-sections'
+          - arch: arm64
+            msystem: CLANGARM64
+            packages: mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-openssl
+            cc: clang
+            extra_ldflags: '-s -Wl,--gc-sections'
+    defaults:
+      run:
+        shell: msys2 {0}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install cross-compile tools (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: msys2/setup-msys2@v2
         with:
-          targets: ${{ matrix.target }}
-
-      - name: Build release binary
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
-          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER: arm-linux-gnueabihf-gcc
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Package archive & SHA-256 (Unix)
-        if: matrix.archive == 'tar'
-        shell: bash
+          msystem: ${{ matrix.msystem }}
+          update: false
+          install: ${{ matrix.packages }} zip
+      - name: Build frontmux-relay.exe (${{ matrix.arch }})
         run: |
+          set -euo pipefail
+          ASSET="frontmux-relay-windows-${{ matrix.arch }}.zip"
           mkdir -p dist/pkg
-          cp target/${{ matrix.target }}/release/frontmux-relay dist/pkg/
-          cp config.example.json README.md LICENSE dist/pkg/
-          tar -czf dist/${{ matrix.asset_name }} -C dist/pkg .
-          sha256sum dist/${{ matrix.asset_name }} > dist/${{ matrix.asset_name }}.sha256
-
-      - name: Package archive & SHA-256 (Windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/frontmux-relay.exe dist/pkg/
-          Copy-Item config.example.json, README.md, LICENSE dist/pkg/
-          @'
+          ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror \
+            -ffunction-sections -fdata-sections \
+            -Iinclude -Ithird_party/cjson \
+            ${SRCS} \
+            -o dist/pkg/frontmux-relay.exe \
+            ${{ matrix.extra_ldflags }} \
+            -Wl,-Bstatic -lssl -lcrypto -Wl,-Bdynamic \
+            -lws2_32 -lcrypt32 -lbcrypt -ladvapi32 -pthread
+          cat > dist/pkg/run-frontmux.bat << 'EOF'
           @echo off
-          frontmux-relay.exe
+          cd /d "%~dp0"
+          frontmux-relay.exe --menu
           pause
-          '@ | Set-Content -Path dist/pkg/run-frontmux.bat -Encoding ASCII
-          Compress-Archive -Path dist/pkg/* -DestinationPath dist/${{ matrix.asset_name }}
-          $hash = (Get-FileHash dist/${{ matrix.asset_name }} -Algorithm SHA256).Hash.ToLower()
-          "$hash  ${{ matrix.asset_name }}" | Set-Content -Path dist/${{ matrix.asset_name }}.sha256 -Encoding ASCII
-
+          EOF
+          cp LICENSE dist/pkg/ 2>/dev/null || true
+          cp THIRD_PARTY_NOTICES.md dist/pkg/ 2>/dev/null || true
+          (cd dist/pkg && zip -9 "../${ASSET}" *)
+          (cd dist && sha256sum "${ASSET}" > "${ASSET}.sha256")
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset_name }}
-          path: |
-            dist/${{ matrix.asset_name }}
-            dist/${{ matrix.asset_name }}.sha256
+          name: windows-${{ matrix.arch }}
+          path: dist/*.zip*
 
+  # ── 2. Linux glibc (x86_64, ARM64) ──────────────────────────────────────────
+  build-linux-glibc:
+    name: Linux glibc (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSSL dev headers
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends gcc libssl-dev
+      - name: Build frontmux-relay (${{ matrix.arch }})
+        run: |
+          set -euo pipefail
+          ASSET="frontmux-relay-linux-${{ matrix.arch }}.tar.gz"
+          mkdir -p dist/pkg
+          gcc -std=c11 -O2 -Wall -Wextra -Werror \
+            -ffunction-sections -fdata-sections \
+            -D_POSIX_C_SOURCE=200809L \
+            -Iinclude -Ithird_party/cjson \
+            ${SRCS} \
+            -o dist/pkg/frontmux-relay \
+            -s -Wl,--gc-sections \
+            -lssl -lcrypto -pthread
+          cp LICENSE dist/pkg/ 2>/dev/null || true
+          cp THIRD_PARTY_NOTICES.md dist/pkg/ 2>/dev/null || true
+          tar -C dist/pkg -czf "dist/${ASSET}" .
+          (cd dist && sha256sum "${ASSET}" > "${ASSET}.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*.tar.gz*
+
+  # ── 3. Linux Static musl (x86_64, ARM64, ARMv7) via Alpine Docker ───────────
+  build-linux-musl:
+    name: Linux musl static (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+          - arch: armv7
+            runner: ubuntu-24.04
+            platform: linux/arm/v7
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+        if: matrix.arch == 'armv7'
+      - name: Build static musl binary (${{ matrix.arch }})
+        run: |
+          set -euo pipefail
+          ASSET="frontmux-relay-linux-${{ matrix.arch }}-musl.tar.gz"
+          mkdir -p dist/pkg
+          docker run --rm --platform "${{ matrix.platform }}" \
+            -v "$PWD:/src" -w /src alpine:3.20 sh -euo pipefail -c "
+              apk add --no-cache gcc musl-dev openssl-dev openssl-libs-static
+              gcc -std=c11 -O2 -Wall -Wextra -Werror \
+                -ffunction-sections -fdata-sections \
+                -D_POSIX_C_SOURCE=200809L \
+                -Iinclude -Ithird_party/cjson \
+                ${SRCS} \
+                -o dist/pkg/frontmux-relay \
+                -static -s -Wl,--gc-sections \
+                -lssl -lcrypto -pthread
+            "
+          cp LICENSE dist/pkg/ 2>/dev/null || true
+          cp THIRD_PARTY_NOTICES.md dist/pkg/ 2>/dev/null || true
+          tar -C dist/pkg -czf "dist/${ASSET}" .
+          (cd dist && sha256sum "${ASSET}" > "${ASSET}.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}-musl
+          path: dist/*.tar.gz*
+
+  # ── 4. macOS (ARM64 Apple Silicon, x86_64 Intel) ────────────────────────────
+  build-macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-14
+          - arch: x86_64
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSSL@3 via Homebrew
+        run: |
+          brew install openssl@3
+          echo "OSSL_PREFIX=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+      - name: Build frontmux-relay (${{ matrix.arch }})
+        run: |
+          set -euo pipefail
+          ASSET="frontmux-relay-macos-${{ matrix.arch }}.tar.gz"
+          mkdir -p dist/pkg
+          clang -std=c11 -O2 -Wall -Wextra -Werror \
+            -ffunction-sections -fdata-sections \
+            -D_POSIX_C_SOURCE=200809L \
+            -Iinclude -Ithird_party/cjson -I"${OSSL_PREFIX}/include" \
+            ${SRCS} \
+            -o dist/pkg/frontmux-relay \
+            -Wl,-dead_strip \
+            "${OSSL_PREFIX}/lib/libssl.a" "${OSSL_PREFIX}/lib/libcrypto.a" -pthread
+          strip dist/pkg/frontmux-relay
+          cp LICENSE dist/pkg/ 2>/dev/null || true
+          cp THIRD_PARTY_NOTICES.md dist/pkg/ 2>/dev/null || true
+          tar -C dist/pkg -czf "dist/${ASSET}" .
+          (cd dist && shasum -a 256 "${ASSET}" > "${ASSET}.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*.tar.gz*
+
+  # ── 5. Android / Termux (arm64, armv7, x86_64) + jniLibs.zip ────────────────
   build-android:
-    name: Build Android (arm64, armv7, x86_64)
-    runs-on: ubuntu-latest
+    name: Android & Termux (all ABIs + jniLibs)
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: nttld/setup-ndk@v1
+        id: ndk
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-      - name: Setup pre-installed Android NDK & cargo-ndk
+          ndk-version: r26d
+          add-to-path: false
+      - name: Download OpenSSL source
         run: |
-          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -n 1)}}"
-          echo "Using Android NDK: $NDK_PATH"
-          echo "ANDROID_NDK_HOME=$NDK_PATH" >> $GITHUB_ENV
-          cargo install cargo-ndk --locked
-      - name: Build Android binaries
+          set -euo pipefail
+          curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VER}/openssl-${OPENSSL_VER}.tar.gz" -o openssl.tar.gz
+          tar -xzf openssl.tar.gz
+          mv "openssl-${OPENSSL_VER}" openssl-src
+      - name: Build OpenSSL + frontmux-relay for arm64, armv7, x86_64
+        env:
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
         run: |
-          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 build --release
-          mkdir -p dist/jniLibs/arm64-v8a dist/jniLibs/armeabi-v7a dist/jniLibs/x86_64
-          cp target/aarch64-linux-android/release/frontmux-relay dist/jniLibs/arm64-v8a/libfrontmux-relay.so
-          cp target/armv7-linux-androideabi/release/frontmux-relay dist/jniLibs/armeabi-v7a/libfrontmux-relay.so
-          cp target/x86_64-linux-android/release/frontmux-relay dist/jniLibs/x86_64/libfrontmux-relay.so
-      - name: Package Android archives & SHA-256
-        run: |
-          tar -czf dist/frontmux-relay-android-arm64.tar.gz -C dist/jniLibs/arm64-v8a libfrontmux-relay.so
-          tar -czf dist/frontmux-relay-android-armv7.tar.gz -C dist/jniLibs/armeabi-v7a libfrontmux-relay.so
-          tar -czf dist/frontmux-relay-android-x86_64.tar.gz -C dist/jniLibs/x86_64 libfrontmux-relay.so
-          (cd dist/jniLibs && zip -r ../frontmux-relay-android-jniLibs.zip .)
-          cd dist
-          for f in frontmux-relay-android-arm64.tar.gz frontmux-relay-android-armv7.tar.gz frontmux-relay-android-x86_64.tar.gz frontmux-relay-android-jniLibs.zip; do
-            sha256sum "$f" > "$f.sha256"
-          done
-      - uses: actions/upload-artifact@v4
-        with:
-          name: android-packages
-          path: |
-            dist/frontmux-relay-android-*.tar.gz*
-            dist/frontmux-relay-android-jniLibs.zip*
+          set -euo pipefail
+          mkdir -p dist jniLibs
+          TOOLCHAIN="${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64"
+          export PATH="${TOOLCHAIN}/bin:${PATH}"
 
-  package-relays:
-    name: Package All Server Relay Templates
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Zip relay packages & compute SHA-256
-        run: |
-          mkdir -p dist
-          (cd relays/cloudflare && zip -r ../../dist/cf-relay.zip _worker.js)
-          (cd relays/vercel && zip -r ../../dist/vercel-relay.zip .)
-          (cd relays/netlify && zip -r ../../dist/netlify-relay.zip .)
-          (cd relays/render && zip -r ../../dist/render-relay.zip .)
-          (cd relays/supabase && zip -r ../../dist/supabase-relay.zip .)
-          (cd relays/google-cloud-run && zip -r ../../dist/google-cloud-run-relay.zip .)
-          (cd relays/fly-io && zip -r ../../dist/fly-io-relay.zip .)
-          (cd relays/aws-lambda && zip -r ../../dist/aws-lambda-relay.zip .)
-          (cd relays/deno-deploy && zip -r ../../dist/deno-deploy-relay.zip .)
-          (cd relays/vps && zip -r ../../dist/vps-relay.zip .)
-          cp relays/google-apps-script/Code.gs dist/google-apps-script-Code.gs
-          cd dist
-          for f in *.zip google-apps-script-Code.gs; do
-            sha256sum "$f" > "$f.sha256"
-          done
+          build_abi() {
+            local ABI="$1" OSSL_TARGET="$2" CC_PREFIX="$3" NAME="$4"
+            echo "=== Building Android ${ABI} (${NAME}) ==="
+            local OSSL_OUT="$PWD/ossl-${ABI}"
+            rm -rf "${OSSL_OUT}" && mkdir -p "${OSSL_OUT}"
+            (
+              cd openssl-src
+              make distclean >/dev/null 2>&1 || true
+              ./Configure "${OSSL_TARGET}" -D__ANDROID_API__=21 \
+                no-shared no-tests no-ui-console --prefix="${OSSL_OUT}"
+              make -j"$(nproc)" build_libs
+              make install_dev
+            )
+
+            local PKG="dist/pkg-${NAME}"
+            rm -rf "${PKG}" && mkdir -p "${PKG}" "jniLibs/${ABI}"
+
+            "${CC_PREFIX}21-clang" -std=c11 -O2 -Wall -Wextra -Werror \
+              -ffunction-sections -fdata-sections \
+              -D_POSIX_C_SOURCE=200809L \
+              -Iinclude -Ithird_party/cjson -I"${OSSL_OUT}/include" \
+              ${SRCS} \
+              -o "${PKG}/frontmux-relay" \
+              -s -Wl,--gc-sections -pie -fPIE \
+              "${OSSL_OUT}/lib/libssl.a" "${OSSL_OUT}/lib/libcrypto.a" -llog -ldl -pthread
+
+            # Also build shared library libfrontmux-relay.so for Android app jniLibs
+            "${CC_PREFIX}21-clang" -std=c11 -O2 -Wall -Wextra -Werror \
+              -ffunction-sections -fdata-sections -fPIC -shared \
+              -D_POSIX_C_SOURCE=200809L \
+              -Iinclude -Ithird_party/cjson -I"${OSSL_OUT}/include" \
+              ${SRCS} \
+              -o "jniLibs/${ABI}/libfrontmux-relay.so" \
+              -s -Wl,--gc-sections -Wl,-soname,libfrontmux-relay.so \
+              "${OSSL_OUT}/lib/libssl.a" "${OSSL_OUT}/lib/libcrypto.a" -llog -ldl -pthread
+
+            cp LICENSE "${PKG}/" 2>/dev/null || true
+            cp THIRD_PARTY_NOTICES.md "${PKG}/" 2>/dev/null || true
+            local ASSET="frontmux-relay-android-${NAME}.tar.gz"
+            tar -C "${PKG}" -czf "dist/${ASSET}" .
+            (cd dist && sha256sum "${ASSET}" > "${ASSET}.sha256")
+            rm -rf "${PKG}"
+          }
+
+          build_abi "arm64-v8a"   "android-arm64" "aarch64-linux-android"     "arm64"
+          build_abi "armeabi-v7a" "android-arm"   "armv7a-linux-androideabi"  "armv7"
+          build_abi "x86_64"      "android-x86_64" "x86_64-linux-android"     "x86_64"
+
+          (zip -r -9 "dist/frontmux-relay-android-jniLibs.zip" jniLibs)
+          (cd dist && sha256sum "frontmux-relay-android-jniLibs.zip" > "frontmux-relay-android-jniLibs.zip.sha256")
       - uses: actions/upload-artifact@v4
         with:
-          name: relay-packages
+          name: android-all
+          path: |
+            dist/*.tar.gz*
+            dist/*.zip*
+
+  # ── 6. Server Relay Templates (all 11 backends) ─────────────────────────────
+  package-relays:
+    name: Server Relay Templates
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package all 11 relay templates
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          pack_relay() {
+            local DIR="$1" OUT="$2"
+            (cd "relays/${DIR}" && zip -r -9 "../../dist/${OUT}" .)
+            (cd dist && sha256sum "${OUT}" > "${OUT}.sha256")
+          }
+
+          pack_relay "cloudflare"       "cf-relay.zip"
+          pack_relay "render"           "render-relay.zip"
+          pack_relay "vps"              "vps-relay.zip"
+          pack_relay "vercel"           "vercel-relay.zip"
+          pack_relay "netlify"          "netlify-relay.zip"
+          pack_relay "supabase"         "supabase-relay.zip"
+          pack_relay "google-cloud-run" "google-cloud-run-relay.zip"
+          pack_relay "fly-io"           "fly-io-relay.zip"
+          pack_relay "aws-lambda"       "aws-lambda-relay.zip"
+          pack_relay "deno-deploy"      "deno-deploy-relay.zip"
+
+          cp "relays/google-apps-script/Code.gs" "dist/google-apps-script-Code.gs"
+          (cd dist && sha256sum "google-apps-script-Code.gs" > "google-apps-script-Code.gs.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-relays
           path: dist/*
 
-  publish-release:
-    needs: [build-core, build-android, package-relays]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+  # ── 7. Publish GitHub Release ───────────────────────────────────────────────
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs:
+      - build-windows
+      - build-linux-glibc
+      - build-linux-musl
+      - build-macos
+      - build-android
+      - package-relays
     steps:
       - uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          path: release-assets
           merge-multiple: true
+      - name: List & verify release assets
+        run: |
+          ls -lh release-assets/
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: "frontmux-relay ${{ github.event.inputs.tag || github.ref_name }}"
+          draft: false
+          prerelease: false
           generate_release_notes: true
-          files: artifacts/*
+          files: release-assets/*
